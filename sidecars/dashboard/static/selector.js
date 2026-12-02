@@ -4,6 +4,8 @@ import { esc, fmtCompact } from './format.js';
 import {
   ALL_CONVERSATIONS_ID,
   PROJECT_SCOPE_PREFIX,
+  SCOPE_PROJECT_PAGE_SIZE,
+  SCOPE_PROJECT_PAGE_STEP,
   UNASSIGNED_PROJECT_ID,
   state
 } from './state.js';
@@ -188,12 +190,16 @@ function scopeMakeConvButton(c, isSubagent, currentTargetId, isDirectMatch) {
   const agentHtml = (isSubagent && c.agent_name)
     ? ('<span class="scope-agent-tag">' + esc(c.agent_name) + '</span>')
     : '';
+  const archHtml = c.archived
+    ? '<span class="scope-agent-tag">archived</span>'
+    : '';
 
   btn.innerHTML =
     '<span class="scope-item-main">' +
       prefixHtml +
       '<span class="scope-item-title">' + esc(title) + '</span>' +
       agentHtml +
+      archHtml +
     '</span>' +
     '<span class="scope-item-meta mono">' + esc(fmtCompact(c.current_tokens)) + '</span>';
 
@@ -267,6 +273,101 @@ function scopeRenderConversationBranch(container, conv, idxData, q, currentTarge
   }
 }
 
+function scopeBranchHasId(conv, targetId, childrenByParent, visited) {
+  if (!targetId) return false;
+  if (conv.conversation_id === targetId) return true;
+  if (visited.has(conv.conversation_id)) return false;
+  visited.add(conv.conversation_id);
+  const kids = childrenByParent[conv.conversation_id] || [];
+  for (let i = 0; i < kids.length; i++) {
+    if (scopeBranchHasId(kids[i], targetId, childrenByParent, visited)) return true;
+  }
+  return false;
+}
+
+function scopeRenderConvList(container, convList, scopeKey, idxData, q, currentTargetId, showTwistyCol) {
+  let rendered = 0;
+  if (q) {
+    convList.forEach(function (conv) {
+      scopeRenderConversationBranch(container, conv, idxData, q, currentTargetId, showTwistyCol);
+      rendered += 1;
+    });
+    return rendered;
+  }
+
+  const activeList = [];
+  const archivedList = [];
+  convList.forEach(function (c) {
+    if (c.archived) archivedList.push(c);
+    else activeList.push(c);
+  });
+
+  const limit = state.projectPageLimits.get(scopeKey) || SCOPE_PROJECT_PAGE_SIZE;
+  const visibleActive = activeList.slice(0, limit);
+  const hiddenActive = activeList.slice(limit);
+  hiddenActive.forEach(function (c) {
+    const hasRelevant =
+      scopeBranchHasId(c, currentTargetId, idxData.childrenByParent, new Set()) ||
+      scopeBranchHasId(c, state.activeConvId, idxData.childrenByParent, new Set());
+    if (hasRelevant) visibleActive.push(c);
+  });
+
+  visibleActive.forEach(function (conv) {
+    scopeRenderConversationBranch(container, conv, idxData, q, currentTargetId, showTwistyCol);
+    rendered += 1;
+  });
+
+  const remActive = activeList.length - visibleActive.length;
+  if (remActive > 0) {
+    const moreBtn = document.createElement('button');
+    moreBtn.type = 'button';
+    moreBtn.className = 'scope-more-btn';
+    moreBtn.textContent = 'Show ' + remActive + ' more…';
+    moreBtn.addEventListener('click', function (e) {
+      e.stopPropagation();
+      const nextLimit = remActive <= SCOPE_PROJECT_PAGE_STEP + 10
+        ? activeList.length
+        : (limit + SCOPE_PROJECT_PAGE_STEP);
+      state.projectPageLimits.set(scopeKey, nextLimit);
+      state.lastScopeTreeSig = null;
+      scopeRenderTreeList();
+    });
+    container.appendChild(moreBtn);
+  }
+
+  if (archivedList.length > 0) {
+    const archHasRelevant = archivedList.some(function (c) {
+      return (
+        scopeBranchHasId(c, currentTargetId, idxData.childrenByParent, new Set()) ||
+        scopeBranchHasId(c, state.activeConvId, idxData.childrenByParent, new Set())
+      );
+    });
+    const showArch = archHasRelevant || state.expandedArchivedProjects.has(scopeKey);
+    const archBtn = document.createElement('button');
+    archBtn.type = 'button';
+    archBtn.className = 'scope-archived-btn';
+    archBtn.textContent = (showArch ? '▾ ' : '▸ ') + 'Archived (' + archivedList.length + ')';
+    archBtn.addEventListener('click', function (e) {
+      e.stopPropagation();
+      if (state.expandedArchivedProjects.has(scopeKey)) {
+        state.expandedArchivedProjects.delete(scopeKey);
+      } else {
+        state.expandedArchivedProjects.add(scopeKey);
+      }
+      state.lastScopeTreeSig = null;
+      scopeRenderTreeList();
+    });
+    container.appendChild(archBtn);
+    if (showArch) {
+      archivedList.forEach(function (conv) {
+        scopeRenderConversationBranch(container, conv, idxData, q, currentTargetId, showTwistyCol);
+        rendered += 1;
+      });
+    }
+  }
+  return rendered;
+}
+
 function scopeRenderTreeList() {
   const treeEl = document.getElementById('scopeTreeList');
   if (!treeEl || !state.scopeMenuOpen) return;
@@ -276,8 +377,31 @@ function scopeRenderTreeList() {
   const q = (state.scopeFilterQuery || '').trim().toLowerCase();
   const currentTargetId = scopeCurrentTargetId();
 
+  const activeProjId = convsData.active_project_id || (
+    state.activeConvId && idxData.byId[state.activeConvId]
+      ? (idxData.byId[state.activeConvId].project_id || UNASSIGNED_PROJECT_ID)
+      : null
+  );
+  let selectedProjId = null;
+  if (state.viewMode === 'project' && state.selectedProjectScopeId) {
+    const rawSid = state.selectedProjectScopeId;
+    selectedProjId = rawSid.indexOf(PROJECT_SCOPE_PREFIX) === 0
+      ? rawSid.slice(PROJECT_SCOPE_PREFIX.length)
+      : rawSid;
+  } else if (state.viewMode === 'conversation' && currentTargetId && idxData.byId[currentTargetId]) {
+    selectedProjId = idxData.byId[currentTargetId].project_id || UNASSIGNED_PROJECT_ID;
+  }
+
   const overridesSig = Array.from(scopeParentOverrides.entries())
     .map(function (kv) { return kv[0] + ':' + (kv[1] ? '1' : '0'); })
+    .sort()
+    .join(',');
+  const projOverridesSig = Array.from(state.projectExpandOverrides.entries())
+    .map(function (kv) { return kv[0] + ':' + (kv[1] ? '1' : '0'); })
+    .sort()
+    .join(',');
+  const projLimitsSig = Array.from(state.projectPageLimits.entries())
+    .map(function (kv) { return kv[0] + ':' + kv[1]; })
     .sort()
     .join(',');
   const projSig = idxData.projects.map(function (p) {
@@ -289,7 +413,8 @@ function scopeRenderTreeList() {
       c.title || '',
       c.project_id || '',
       c.parent_id || '',
-      c.agent_name || ''
+      c.agent_name || '',
+      c.archived ? '1' : '0'
     ].join(':');
   }).join('|');
   const liveListSig = idxData.convs.map(function (c) {
@@ -300,7 +425,11 @@ function scopeRenderTreeList() {
     state.viewMode,
     currentTargetId || '',
     state.activeConvId || '',
-    Array.from(state.collapsedProjects).sort().join(','),
+    activeProjId || '',
+    selectedProjId || '',
+    projOverridesSig,
+    projLimitsSig,
+    Array.from(state.expandedArchivedProjects).sort().join(','),
     overridesSig,
     projSig,
     structListSig
@@ -379,12 +508,22 @@ function scopeRenderTreeList() {
     const topConvs = idxData.convs.filter(function (c) {
       return !c.is_subagent || !idxData.byId[c.parent_id];
     });
-    topConvs.forEach(function (conv) {
-      if (q && !scopeSubtreeMatches(conv, q, idxData.childrenByParent, new Set())) return;
-      scopeRenderConversationBranch(treeEl, conv, idxData, q, currentTargetId, anySubagents);
-      renderedCount += 1;
-    });
+    const visibleTops = q
+      ? topConvs.filter(function (conv) {
+          return scopeSubtreeMatches(conv, q, idxData.childrenByParent, new Set());
+        })
+      : topConvs;
+    renderedCount += scopeRenderConvList(
+      treeEl,
+      visibleTops,
+      '__flat__',
+      idxData,
+      q,
+      currentTargetId,
+      anySubagents
+    );
   } else {
+    const singleProject = idxData.projects.length <= 1;
     idxData.projects.forEach(function (proj) {
       const projScopeId = PROJECT_SCOPE_PREFIX + proj.project_id;
       const projMatches = !q || proj.name.toLowerCase().indexOf(q) !== -1;
@@ -402,7 +541,13 @@ function scopeRenderTreeList() {
         return;
       }
 
-      const isProjCollapsed = !q && state.collapsedProjects.has(proj.project_id);
+      const defaultExpanded = singleProject || proj.project_id === activeProjId || proj.project_id === selectedProjId;
+      const isProjExpanded = q
+        ? true
+        : (state.projectExpandOverrides.has(proj.project_id)
+            ? Boolean(state.projectExpandOverrides.get(proj.project_id))
+            : defaultExpanded);
+      const isProjCollapsed = !isProjExpanded;
       const isProjSelected = state.viewMode === 'project' && state.selectedProjectScopeId === projScopeId;
 
       const pRow = document.createElement('div');
@@ -415,11 +560,7 @@ function scopeRenderTreeList() {
       pTwisty.textContent = isProjCollapsed ? '▸' : '▾';
       pTwisty.addEventListener('click', function (e) {
         e.stopPropagation();
-        if (state.collapsedProjects.has(proj.project_id)) {
-          state.collapsedProjects.delete(proj.project_id);
-        } else {
-          state.collapsedProjects.add(proj.project_id);
-        }
+        state.projectExpandOverrides.set(proj.project_id, isProjCollapsed);
         state.lastScopeTreeSig = null;
         scopeRenderTreeList();
       });
@@ -450,9 +591,7 @@ function scopeRenderTreeList() {
       renderedCount += 1;
 
       if (!isProjCollapsed) {
-        visibleTops.forEach(function (conv) {
-          scopeRenderConversationBranch(treeEl, conv, idxData, q, currentTargetId, true);
-        });
+        scopeRenderConvList(treeEl, visibleTops, proj.project_id, idxData, q, currentTargetId, true);
       }
     });
   }

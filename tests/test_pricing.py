@@ -33,8 +33,8 @@ class TestPricing(unittest.TestCase):
             self.assertFalse(cat_pre.override_active)
 
             cases = [
-                ("Gemini 4 Carbon (High)", "gemini-4-carbon", 2.0, 0.1, 10.0),
-                ("Gemini 4 Argon", "gemini-4-argon", 2.0, 0.1, 10.0),
+                ("Gemini 4 Carbon (High)", "gemini-4-carbon", 4.0, 0.2, 20.0),
+                ("Gemini 4 Argon", "gemini-4-argon", 4.0, 0.2, 20.0),
                 ("Gemini 4 Neon (High)", "gemini-4-neon", 3.0, 0.15, 15.0),
                 ("gemini-4-neon", "gemini-4-neon", 3.0, 0.15, 15.0),
                 ("Subagent · Gemini 4 Neon (High)", "gemini-4-neon", 3.0, 0.15, 15.0),
@@ -104,13 +104,25 @@ class TestPricing(unittest.TestCase):
             self.assertEqual(cat_pre.resolve_model("some-future-custom-model-9000").status, "unpriced")
 
             carbon_pre = cat_pre.resolve_model("Gemini 4 Carbon").entry
+            argon_pre = cat_pre.resolve_model("Gemini 4 Argon").entry
+            neon_pre = cat_pre.resolve_model("Gemini 4 Neon").entry
             flash_pre = cat_pre.resolve_model("Gemini 3 Flash").entry
-            assert carbon_pre is not None and flash_pre is not None
-            self.assertTrue(carbon_pre.has_future_change)
-            self.assertEqual(carbon_pre.future_effective_date, "2026-12-01")
-            self.assertAlmostEqual(carbon_pre.future_rates["input"], 4.0, places=6)
+            assert carbon_pre is not None and argon_pre is not None and neon_pre is not None and flash_pre is not None
+            self.assertFalse(carbon_pre.has_future_change)
+            self.assertFalse(carbon_pre.deprecated)
+            self.assertEqual(carbon_pre.deprecated_note, "")
+            self.assertTrue(argon_pre.deprecated)
+            self.assertIn("historical", argon_pre.deprecated_note.lower())
+            self.assertFalse(neon_pre.deprecated)
             self.assertTrue(flash_pre.has_future_change)
             self.assertEqual(flash_pre.future_effective_date, "2027-01-01")
+
+            argon_val = cat_pre.value_model_group("Gemini 4 Argon", 1, 1000, 0, 100)
+            self.assertTrue(argon_val["deprecated"])
+            self.assertIn("historical", argon_val["deprecated_note"].lower())
+            cfg_items = {item["id"]: item for item in cat_pre.get_config()["catalog"]}
+            self.assertTrue(cfg_items["gemini-4-argon"]["deprecated"])
+            self.assertFalse(cfg_items["gemini-4-carbon"]["deprecated"])
 
             cat_dec = PricingCatalog(state_dir=state, as_of_date="2026-12-01")
             carbon_dec = cat_dec.resolve_model("Orchestrator (Carbon) · Planner").entry
@@ -230,23 +242,23 @@ class TestPricing(unittest.TestCase):
             try:
                 m_orch = engine.get_metrics(cid_orch)
                 val = m_orch["valuation"]
-                self.assertAlmostEqual(val["own"]["cost_usd"], 5.60, places=6)
-                self.assertAlmostEqual(val["own"]["credits"], 560.0, places=6)
+                self.assertAlmostEqual(val["own"]["cost_usd"], 8.80, places=6)
+                self.assertAlmostEqual(val["own"]["credits"], 880.0, places=6)
                 self.assertAlmostEqual(val["own"]["future_cost_usd"], 8.80, places=6)
                 self.assertAlmostEqual(val["subagents"]["cost_usd"], 0.55, places=6)
-                self.assertAlmostEqual(val["cost_usd"], 6.15, places=6)
+                self.assertAlmostEqual(val["cost_usd"], 9.35, places=6)
                 self.assertAlmostEqual(val["future_cost_usd"], 9.35, places=6)
-                self.assertTrue(val["has_future_change"])
-                self.assertEqual(val["future_effective_dates"], ["2026-12-01"])
+                self.assertFalse(val["has_future_change"])
+                self.assertEqual(val["future_effective_dates"], [])
 
                 orch_sav = val["orchestrator"]
                 self.assertTrue(orch_sav["present"])
-                self.assertAlmostEqual(orch_sav["savings_usd"], 0.80, places=6)
-                self.assertAlmostEqual(orch_sav["savings_pct"], 12.5, places=4)
+                self.assertAlmostEqual(orch_sav["savings_usd"], 4.00, places=6)
+                self.assertAlmostEqual(orch_sav["savings_pct"], 31.2, places=4)
                 self.assertAlmostEqual(orch_sav["future_savings_usd"], 4.00, places=6)
                 self.assertAlmostEqual(orch_sav["future_savings_pct"], 31.2, places=4)
 
-                self.assertAlmostEqual(m_orch["steps"][0]["cost_usd"], 3.20, places=6)
+                self.assertAlmostEqual(m_orch["steps"][0]["cost_usd"], 6.40, places=6)
                 self.assertAlmostEqual(m_orch["steps"][1]["cost_usd"], 2.40, places=6)
                 self.assertAlmostEqual(m_orch["subagents"]["items"][0]["cost_usd"], 0.55, places=6)
 
@@ -263,9 +275,9 @@ class TestPricing(unittest.TestCase):
                 finally:
                     engine2.close()
                 v_all = m_all["valuation"]
-                self.assertAlmostEqual(v_all["cost_usd"], 7.65, places=6)
+                self.assertAlmostEqual(v_all["cost_usd"], 10.85, places=6)
                 self.assertAlmostEqual(v_all["future_cost_usd"], 12.35, places=6)
-                self.assertEqual(v_all["future_effective_dates"], ["2026-12-01", "2027-01-01"])
+                self.assertEqual(v_all["future_effective_dates"], ["2027-01-01"])
 
                 dumped = json.dumps(m_all).lower()
                 self.assertNotIn("cache_savings", dumped)
@@ -426,17 +438,17 @@ class TestPricing(unittest.TestCase):
                     w5 = w_span["5h"]
                     self.assertEqual(w5["total_steps"], 2)
                     self.assertAlmostEqual(w5["cost_usd"], 2.95, places=6)
-                    self.assertAlmostEqual(w5["by_pool"]["gemini"]["orchestrator"]["savings_usd"], 0.80, places=6)
+                    self.assertAlmostEqual(w5["by_pool"]["gemini"]["orchestrator"]["savings_usd"], 4.00, places=6)
                     self.assertNotIn("Orchestrator (Carbon) · Planner", w5["by_model"])
 
                     w7 = w_span["7d"]
                     self.assertEqual(w7["total_steps"], 3)
-                    self.assertAlmostEqual(w7["cost_usd"], 6.15, places=6)
+                    self.assertAlmostEqual(w7["cost_usd"], 9.35, places=6)
 
                     w_tot = w_span["total"]
                     self.assertEqual(w_tot["total_steps"], 4)
-                    self.assertAlmostEqual(w_tot["cost_usd"], 9.35, places=6)
-                    self.assertAlmostEqual(w_tot["by_pool"]["gemini"]["cost_usd"], 6.15, places=6)
+                    self.assertAlmostEqual(w_tot["cost_usd"], 12.55, places=6)
+                    self.assertAlmostEqual(w_tot["by_pool"]["gemini"]["cost_usd"], 9.35, places=6)
                     self.assertAlmostEqual(w_tot["by_pool"]["partner"]["cost_usd"], 3.20, places=6)
 
                     m_fresh = engine.get_metrics(cid_fresh)
@@ -456,10 +468,10 @@ class TestPricing(unittest.TestCase):
                     v24 = m_all_24h["valuation"]
                     self.assertAlmostEqual(v24["windows"]["selected"]["cost_usd"], 4.23, places=6)
                     self.assertAlmostEqual(v24["windows"]["5h"]["cost_usd"], 4.23, places=6)
-                    self.assertAlmostEqual(v24["windows"]["7d"]["cost_usd"], 7.43, places=6)
+                    self.assertAlmostEqual(v24["windows"]["7d"]["cost_usd"], 10.63, places=6)
 
                     m_all_all = engine2.get_metrics(ALL_CONVERSATIONS_ID, window="all")
-                    self.assertAlmostEqual(m_all_all["valuation"]["cost_usd"], 12.13, places=6)
+                    self.assertAlmostEqual(m_all_all["valuation"]["cost_usd"], 15.33, places=6)
                 finally:
                     engine2.close()
 
@@ -524,35 +536,35 @@ class TestPricing(unittest.TestCase):
         """Overriding current catalog rates keeps future schedule visible and never auto-reverts."""
         with tempfile.TemporaryDirectory() as tmp:
             state = Path(tmp) / "state"
-            cat_pre = PricingCatalog(state_dir=state, as_of_date="2026-11-15")
+            cat_pre = PricingCatalog(state_dir=state, as_of_date="2026-12-15")
             cat_pre.update_config(
                 {
                     "action": "set_catalog_override",
-                    "id": "gemini-4-carbon",
-                    "rates": {"input": 2.5, "cache_read": 0.25, "output": 12.5},
+                    "id": "gemini-flash",
+                    "rates": {"input": 1.0, "cache_read": 0.1, "output": 5.0},
                 }
             )
-            entry_pre = cat_pre.resolve_model("Gemini 4 Carbon").entry
+            entry_pre = cat_pre.resolve_model("Gemini 3 Flash").entry
             assert entry_pre is not None
             self.assertEqual(entry_pre.source, "override")
-            self.assertAlmostEqual(entry_pre.rates["input"], 2.5, places=6)
+            self.assertAlmostEqual(entry_pre.rates["input"], 1.0, places=6)
             self.assertTrue(entry_pre.has_future_change)
-            self.assertEqual(entry_pre.future_effective_date, "2026-12-01")
-            self.assertAlmostEqual(entry_pre.future_rates["input"], 4.0, places=6)
+            self.assertEqual(entry_pre.future_effective_date, "2027-01-01")
+            self.assertAlmostEqual(entry_pre.future_rates["input"], 1.5, places=6)
 
             # After effective_date, user's explicit override remains active for current rates.
-            cat_post = PricingCatalog(state_dir=state, as_of_date="2026-12-05")
-            entry_post = cat_post.resolve_model("Gemini 4 Carbon").entry
+            cat_post = PricingCatalog(state_dir=state, as_of_date="2027-01-05")
+            entry_post = cat_post.resolve_model("Gemini 3 Flash").entry
             assert entry_post is not None
             self.assertEqual(entry_post.source, "override")
-            self.assertAlmostEqual(entry_post.rates["input"], 2.5, places=6)
+            self.assertAlmostEqual(entry_post.rates["input"], 1.0, places=6)
             self.assertFalse(entry_post.has_future_change)
 
     def test_negative_orchestrator_savings_when_executor_exceeds_planner_rate(self) -> None:
         """If Executor rate > Planner rate, aggregate_valuation reports clean negative deltas."""
         with tempfile.TemporaryDirectory() as tmp:
             state = Path(tmp) / "state"
-            cat = PricingCatalog(state_dir=state, as_of_date="2026-11-15")
+            cat = PricingCatalog(state_dir=state, as_of_date="2026-12-01")
             cat.update_config(
                 {
                     "action": "set_catalog_override",
@@ -579,9 +591,9 @@ class TestPricing(unittest.TestCase):
                 ]
             )
             orch = agg["orchestrator"]
-            # Actual: Carbon $2 + Hydrogen $5 = $7 vs counterfactual $4 => -$3 (-75%)
-            self.assertAlmostEqual(orch["savings_usd"], -3.0, places=6)
-            self.assertAlmostEqual(orch["savings_pct"], -75.0, places=4)
+            # Actual: Carbon $4 + Hydrogen $5 = $9 vs counterfactual $8 => -$1 (-12.5%)
+            self.assertAlmostEqual(orch["savings_usd"], -1.0, places=6)
+            self.assertAlmostEqual(orch["savings_pct"], -12.5, places=4)
 
     def test_custom_pairings_multi_planner_and_cross_pool_orchestrator_savings(self) -> None:
         """Custom Planner/Executor pairings, multi-planner Executor rows, and intra/inter-pool breakdowns."""

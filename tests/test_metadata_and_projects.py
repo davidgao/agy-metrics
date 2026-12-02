@@ -23,7 +23,11 @@ from agy_metrics.engine import (  # noqa: E402
     MetricsEngine,
     PROJECT_SCOPE_PREFIX,
 )
-from agy_metrics.metadata import parse_pbtxt_title  # noqa: E402
+from agy_metrics.metadata import (  # noqa: E402
+    MetadataIndex,
+    parse_pbtxt_annotation,
+    parse_pbtxt_title,
+)
 
 
 def _create_summaries_db(
@@ -603,6 +607,520 @@ class TestMetadataAndProjects(unittest.TestCase):
                             sse.close()
                 finally:
                     eng.close()
+
+    def test_db_linked_child_detaches_cleanly_on_promotion_across_restart(self) -> None:
+        """Clearing parent_conversation_id in summaries DB detaches a promoted child across reloads."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app_data = root / "antigravity"
+            brain = app_data / "brain"
+            state = app_data / "plugin_data" / "agy-metrics"
+            projects_dir = root / "config" / "projects"
+            projects_dir.mkdir(parents=True)
+
+            cid_parent = "11111111-cccc-1111-cccc-111111111111"
+            cid_child = "22222222-cccc-2222-cccc-222222222222"
+
+            write_jsonl(
+                brain / cid_parent / ".system_generated" / "logs" / "transcript_full.jsonl",
+                [
+                    {
+                        "step_index": 0,
+                        "type": "USER_INPUT",
+                        "created_at": "2026-12-01T10:00:00Z",
+                        "content": "<USER_REQUEST>\nMain thread\n</USER_REQUEST>",
+                    },
+                    {
+                        "step_index": 1,
+                        "type": "PLANNER_RESPONSE",
+                        "created_at": "2026-12-01T10:00:02Z",
+                        "model": "gemini-4-neon-high",
+                        "input_tokens": 1000,
+                        "cache_read_tokens": 0,
+                        "output_tokens": 100,
+                        "content": "Working on main thread.",
+                        "tool_calls": [],
+                    },
+                ],
+            )
+            write_jsonl(
+                brain / cid_child / ".system_generated" / "logs" / "transcript_full.jsonl",
+                [
+                    {
+                        "step_index": 0,
+                        "type": "USER_INPUT",
+                        "created_at": "2026-12-01T10:01:00Z",
+                        "content": "<USER_REQUEST>\nSide question\n</USER_REQUEST>",
+                    },
+                    {
+                        "step_index": 1,
+                        "type": "PLANNER_RESPONSE",
+                        "created_at": "2026-12-01T10:01:02Z",
+                        "model": "gemini-4-neon-high",
+                        "input_tokens": 400,
+                        "cache_read_tokens": 0,
+                        "output_tokens": 50,
+                        "content": "Side answer.",
+                        "tool_calls": [],
+                    },
+                ],
+            )
+            db_path = app_data / "conversation_summaries.db"
+            _create_summaries_db(
+                db_path,
+                [
+                    (cid_parent, "Main Conv", '["file:///tmp/demo"]', "", "", "", 0),
+                    (cid_child, "Side Question", '["file:///tmp/demo"]', "", "", cid_parent, 1),
+                ],
+            )
+
+            eng1 = MetricsEngine(
+                brain_dir=brain,
+                state_dir=state,
+                app_data_dir=app_data,
+                projects_dir=projects_dir,
+            )
+            try:
+                convs1 = {c["conversation_id"]: c for c in eng1.list_conversations()["conversations"]}
+                self.assertTrue(convs1[cid_child]["is_subagent"])
+                self.assertEqual(convs1[cid_child]["parent_id"], cid_parent)
+                parent_m1 = eng1.get_metrics(cid_parent)
+                self.assertEqual(parent_m1["totals"]["output_tokens"], 150)
+                self.assertEqual(len(parent_m1["subagents"]["items"]), 1)
+                self.assertEqual(eng1.get_metrics(cid_child)["model_name"], "Subagent · Gemini 4 Neon (High)")
+            finally:
+                eng1.close()
+
+            # Simulate "Promote to Conversation": clear parent_conversation_id in summaries DB
+            conn = sqlite3.connect(str(db_path))
+            try:
+                conn.execute(
+                    "UPDATE conversation_summaries SET parent_conversation_id = '', nesting_depth = 0 WHERE conversation_id = ?",
+                    (cid_child,),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+            db_ns = db_path.stat().st_mtime_ns + 10_000_000
+            os.utime(db_path, ns=(db_ns, db_ns))
+
+            # Verify detachment on cold restart (rollup cache reload) AND live refresh
+            eng2 = MetricsEngine(
+                brain_dir=brain,
+                state_dir=state,
+                app_data_dir=app_data,
+                projects_dir=projects_dir,
+            )
+            try:
+                convs2 = {c["conversation_id"]: c for c in eng2.list_conversations()["conversations"]}
+                self.assertFalse(convs2[cid_child]["is_subagent"])
+                self.assertIsNone(convs2[cid_child]["parent_id"])
+                parent_m2 = eng2.get_metrics(cid_parent)
+                self.assertEqual(parent_m2["totals"]["output_tokens"], 100)
+                self.assertEqual(parent_m2["subagents"]["items"], [])
+                child_m2 = eng2.get_metrics(cid_child)
+                self.assertFalse(child_m2["is_subagent"])
+                self.assertIsNone(child_m2["parent_id"])
+                self.assertEqual(child_m2["model_name"], "Gemini 4 Neon (High)")
+            finally:
+                eng2.close()
+
+    def test_btw_side_questions_from_conversation_parents_fts_and_pbtxt(self) -> None:
+        """Unpromoted /btw threads link via conversation_parents/FTS/pbtxt; promoted ones stay top-level."""
+        sample_pbtxt = (
+            'title:"Test Conversation For Btw And Fork"  '
+            'last_user_view_time:{seconds:1796200915  nanos:37000000}  '
+            'side_question_cascade_ids:"798d7471-50b9-4c2c-b4c1-f1980fb5e612"  '
+            'side_question_cascade_ids:"25988218-b29d-491a-9a79-302fbd2d95a9"  '
+            'side_question_titles:{key:"25988218-b29d-491a-9a79-302fbd2d95a9"  value:"Merged Btw Branch"}  '
+            'side_question_titles:{key:"798d7471-50b9-4c2c-b4c1-f1980fb5e612"  value:"Kept Btw Branch"}  '
+            'plan_execute:true\n'
+        )
+        t_parsed, sq_ids, sq_titles = parse_pbtxt_annotation(sample_pbtxt)
+        self.assertEqual(t_parsed, "Test Conversation For Btw And Fork")
+        self.assertEqual(
+            sq_ids,
+            (
+                "798d7471-50b9-4c2c-b4c1-f1980fb5e612",
+                "25988218-b29d-491a-9a79-302fbd2d95a9",
+            ),
+        )
+        self.assertEqual(
+            sq_titles["798d7471-50b9-4c2c-b4c1-f1980fb5e612"], "Kept Btw Branch"
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app_data = root / "antigravity"
+            brain = app_data / "brain"
+            state = app_data / "plugin_data" / "agy-metrics"
+            projects_dir = root / "config" / "projects"
+            projects_dir.mkdir(parents=True)
+
+            pid = "proj-btw-1"
+            (projects_dir / f"{pid}.json").write_text(
+                json.dumps(
+                    {
+                        "id": pid,
+                        "name": "agy-metrics",
+                        "projectResources": {
+                            "resources": [{"folderUri": "file:///work/agy-metrics"}]
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            cid_main = "972932d7-c4f4-4db1-bd8b-aa9f6c6dc4b6"
+            cid_prom = "e40dea5c-a3bc-4243-b779-c74aea4af97d"
+            cid_kept = "798d7471-50b9-4c2c-b4c1-f1980fb5e612"
+            cid_merged = "25988218-b29d-491a-9a79-302fbd2d95a9"
+
+            write_jsonl(
+                brain / cid_main / ".system_generated" / "logs" / "transcript_full.jsonl",
+                [
+                    {
+                        "step_index": 0,
+                        "type": "USER_INPUT",
+                        "created_at": "2026-12-02T08:37:24Z",
+                        "content": "<USER_REQUEST>\nMain conv\n</USER_REQUEST>",
+                    },
+                    {
+                        "step_index": 1,
+                        "type": "PLANNER_RESPONSE",
+                        "created_at": "2026-12-02T08:37:25Z",
+                        "model": "gemini-4-neon-high",
+                        "input_tokens": 1000,
+                        "cache_read_tokens": 0,
+                        "output_tokens": 120,
+                        "content": "Ready.",
+                        "tool_calls": [],
+                    },
+                    {
+                        "step_index": 2,
+                        "type": "USER_INPUT",
+                        "created_at": "2026-12-02T08:40:37Z",
+                        "content": f"<USER_REQUEST>\n@[Side question (conversation {cid_merged}): Merged]\n</USER_REQUEST>",
+                    },
+                    {
+                        "step_index": 3,
+                        "type": "PLANNER_RESPONSE",
+                        "created_at": "2026-12-02T08:40:38Z",
+                        "model": "gemini-4-neon-high",
+                        "input_tokens": 200,
+                        "cache_read_tokens": 1000,
+                        "output_tokens": 80,
+                        "content": "Merged.",
+                        "tool_calls": [],
+                    },
+                ],
+            )
+            write_jsonl(
+                brain / cid_prom / ".system_generated" / "logs" / "transcript_full.jsonl",
+                [
+                    {
+                        "step_index": 3,
+                        "type": "USER_INPUT",
+                        "created_at": "2026-12-02T08:38:03Z",
+                        "content": "<USER_REQUEST>\nPromoted btw\n</USER_REQUEST>",
+                    },
+                    {
+                        "step_index": 4,
+                        "type": "PLANNER_RESPONSE",
+                        "created_at": "2026-12-02T08:38:04Z",
+                        "model": "gemini-4-neon-high",
+                        "input_tokens": 1600,
+                        "cache_read_tokens": 0,
+                        "output_tokens": 60,
+                        "content": "Promoted.",
+                        "tool_calls": [],
+                    },
+                ],
+            )
+            write_jsonl(
+                brain / cid_kept / ".system_generated" / "logs" / "transcript_full.jsonl",
+                [
+                    {
+                        "step_index": 3,
+                        "type": "USER_INPUT",
+                        "created_at": "2026-12-02T08:38:42Z",
+                        "content": "<USER_REQUEST>\nKept btw\n</USER_REQUEST>",
+                    },
+                    {
+                        "step_index": 4,
+                        "type": "PLANNER_RESPONSE",
+                        "created_at": "2026-12-02T08:38:43Z",
+                        "model": "gemini-4-neon-high",
+                        "input_tokens": 1500,
+                        "cache_read_tokens": 0,
+                        "output_tokens": 55,
+                        "content": "Kept.",
+                        "tool_calls": [],
+                    },
+                ],
+            )
+            write_jsonl(
+                brain / cid_merged / ".system_generated" / "logs" / "transcript_full.jsonl",
+                [
+                    {
+                        "step_index": 3,
+                        "type": "USER_INPUT",
+                        "created_at": "2026-12-02T08:40:13Z",
+                        "content": "<USER_REQUEST>\nMerged btw\n</USER_REQUEST>",
+                    },
+                    {
+                        "step_index": 4,
+                        "type": "PLANNER_RESPONSE",
+                        "created_at": "2026-12-02T08:40:14Z",
+                        "model": "gemini-4-neon-high",
+                        "input_tokens": 1700,
+                        "cache_read_tokens": 0,
+                        "output_tokens": 90,
+                        "content": "Merged answer.",
+                        "tool_calls": [],
+                    },
+                ],
+            )
+
+            db_path = app_data / "conversation_summaries.db"
+            db_path.parent.mkdir(parents=True, exist_ok=True)
+            conn = sqlite3.connect(str(db_path))
+            try:
+                conn.executescript(
+                    """
+                    CREATE TABLE conversation_summaries (
+                        conversation_id TEXT PRIMARY KEY,
+                        title TEXT NOT NULL DEFAULT '',
+                        workspace_uris TEXT NOT NULL DEFAULT '[]',
+                        project_id TEXT NOT NULL DEFAULT '',
+                        agent_name TEXT NOT NULL DEFAULT '',
+                        parent_conversation_id TEXT NOT NULL DEFAULT '',
+                        nesting_depth INTEGER NOT NULL DEFAULT 0,
+                        last_modified_time TEXT NOT NULL DEFAULT '',
+                        step_count INTEGER NOT NULL DEFAULT 0
+                    );
+                    CREATE TABLE conversation_parents (
+                        conversation_id TEXT PRIMARY KEY,
+                        parent_id TEXT NOT NULL
+                    );
+                    CREATE TABLE conversations_fts (
+                        conversation_id TEXT NOT NULL,
+                        archived INTEGER NOT NULL DEFAULT 0,
+                        title TEXT NOT NULL DEFAULT ''
+                    );
+                    """
+                )
+                # Real desktop DB omits unpromoted /btw from conversation_summaries, keeping them in
+                # conversation_parents + conversations_fts + parent .pbtxt.
+                conn.executemany(
+                    "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    [
+                        (cid_main, "Test Conversation For Btw And Fork", '["file:///work/agy-metrics"]', pid, "", "", 0, "2026-12-02 08:40:42", 4),
+                        (cid_prom, "First Btw Branch Promotion", '["file:///work/agy-metrics"]', pid, "", "", 0, "2026-12-02 08:38:14", 6),
+                    ],
+                )
+                conn.executemany(
+                    "INSERT INTO conversation_parents VALUES (?, ?)",
+                    [(cid_kept, cid_main), (cid_merged, cid_main)],
+                )
+                conn.executemany(
+                    "INSERT INTO conversations_fts VALUES (?, ?, ?)",
+                    [
+                        (cid_main, 0, "Test Conversation For Btw And Fork"),
+                        (cid_prom, 0, "First Btw Branch Promotion"),
+                        (cid_kept, 0, "FTS Fallback Kept"),
+                        (cid_merged, 0, "FTS Fallback Merged"),
+                    ],
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+            ann_dir = app_data / "annotations"
+            ann_dir.mkdir(parents=True, exist_ok=True)
+            (ann_dir / f"{cid_main}.pbtxt").write_text(sample_pbtxt, encoding="utf-8")
+            (ann_dir / f"{cid_prom}.pbtxt").write_text(
+                'title:"First Btw Branch Promotion"  plan_execute:true\n',
+                encoding="utf-8",
+            )
+
+            eng = MetricsEngine(
+                brain_dir=brain,
+                state_dir=state,
+                app_data_dir=app_data,
+                projects_dir=projects_dir,
+            )
+            try:
+                convs_payload = eng.list_conversations()
+                by_id = {c["conversation_id"]: c for c in convs_payload["conversations"]}
+
+                self.assertFalse(by_id[cid_main]["is_subagent"])
+                self.assertFalse(by_id[cid_prom]["is_subagent"])
+                self.assertIsNone(by_id[cid_prom]["parent_id"])
+                self.assertEqual(by_id[cid_prom]["project_id"], pid)
+
+                for scid, exp_title in ((cid_kept, "Kept Btw Branch"), (cid_merged, "Merged Btw Branch")):
+                    self.assertTrue(by_id[scid]["is_subagent"])
+                    self.assertEqual(by_id[scid]["parent_id"], cid_main)
+                    self.assertEqual(by_id[scid]["agent_name"], "btw")
+                    self.assertEqual(by_id[scid]["title"], exp_title)
+                    self.assertEqual(by_id[scid]["project_id"], pid)
+
+                m_main = eng.get_metrics(cid_main)
+                # Main own (120+80=200) + kept (55) + merged (90) = 345 output tokens (promoted excluded)
+                self.assertEqual(m_main["totals"]["output_tokens"], 345)
+                self.assertEqual(len(m_main["subagents"]["items"]), 2)
+
+                m_prom = eng.get_metrics(cid_prom)
+                self.assertEqual(m_prom["totals"]["output_tokens"], 60)
+                self.assertFalse(m_prom["is_subagent"])
+            finally:
+                eng.close()
+
+    def test_summaries_db_dirty_tracking_and_archived_flag(self) -> None:
+        """Dirty DB activity triggers immediate ingest without waiting 60s; archived flag propagates; >100 .pbtxt gates full scandir."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app_data = root / "antigravity"
+            brain = app_data / "brain"
+            state = app_data / "plugin_data" / "agy-metrics"
+            projects_dir = root / "config" / "projects"
+            projects_dir.mkdir(parents=True)
+
+            cid_live = "11111111-dddd-1111-dddd-111111111111"
+            cid_arch = "22222222-dddd-2222-dddd-222222222222"
+            log_live = brain / cid_live / ".system_generated" / "logs" / "transcript_full.jsonl"
+            write_jsonl(
+                log_live,
+                [
+                    {"step_index": 0, "type": "USER_INPUT", "created_at": "2026-12-02T01:00:00Z", "content": "Live conv"},
+                    {"step_index": 1, "type": "PLANNER_RESPONSE", "created_at": "2026-12-02T01:00:01Z", "input_tokens": 500, "cache_read_tokens": 0, "output_tokens": 50, "content": "One", "tool_calls": []},
+                ],
+            )
+            write_jsonl(
+                brain / cid_arch / ".system_generated" / "logs" / "transcript_full.jsonl",
+                [
+                    {"step_index": 0, "type": "USER_INPUT", "created_at": "2026-12-01T01:00:00Z", "content": "Archived conv"},
+                    {"step_index": 1, "type": "PLANNER_RESPONSE", "created_at": "2026-12-01T01:00:01Z", "input_tokens": 600, "cache_read_tokens": 0, "output_tokens": 60, "content": "Done", "tool_calls": []},
+                ],
+            )
+
+            db_path = app_data / "conversation_summaries.db"
+            db_path.parent.mkdir(parents=True, exist_ok=True)
+            conn = sqlite3.connect(str(db_path))
+            try:
+                conn.executescript(
+                    """
+                    CREATE TABLE conversation_summaries (
+                        conversation_id TEXT PRIMARY KEY,
+                        title TEXT NOT NULL DEFAULT '',
+                        workspace_uris TEXT NOT NULL DEFAULT '[]',
+                        project_id TEXT NOT NULL DEFAULT '',
+                        agent_name TEXT NOT NULL DEFAULT '',
+                        parent_conversation_id TEXT NOT NULL DEFAULT '',
+                        nesting_depth INTEGER NOT NULL DEFAULT 0,
+                        last_modified_time TEXT NOT NULL DEFAULT '',
+                        step_count INTEGER NOT NULL DEFAULT 0
+                    );
+                    CREATE TABLE conversations_fts (
+                        conversation_id TEXT NOT NULL,
+                        archived INTEGER NOT NULL DEFAULT 0,
+                        title TEXT NOT NULL DEFAULT ''
+                    );
+                    """
+                )
+                conn.executemany(
+                    "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    [
+                        (cid_live, "Live", "[]", "", "", "", 0, "2026-12-02 01:00:01", 2),
+                        (cid_arch, "Archived", "[]", "", "", "", 0, "2026-12-01 01:00:01", 2),
+                    ],
+                )
+                conn.executemany(
+                    "INSERT INTO conversations_fts VALUES (?, ?, ?)",
+                    [(cid_live, 0, "Live"), (cid_arch, 1, "Archived")],
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+            eng = MetricsEngine(
+                brain_dir=brain,
+                state_dir=state,
+                app_data_dir=app_data,
+                projects_dir=projects_dir,
+            )
+            try:
+                by_id = {c["conversation_id"]: c for c in eng.list_conversations()["conversations"]}
+                self.assertFalse(by_id[cid_live]["archived"])
+                self.assertTrue(by_id[cid_arch]["archived"])
+
+                # Append a new step to an unhooked conversation while _last_full_scan_mono is recent,
+                # and target a different conversation so cid_live is ONLY found via DB dirty tracking.
+                with open(log_live, "a", encoding="utf-8") as f:
+                    f.write(
+                        json.dumps(
+                            {
+                                "step_index": 2,
+                                "type": "PLANNER_RESPONSE",
+                                "created_at": "2026-12-02T01:05:00Z",
+                                "input_tokens": 550,
+                                "cache_read_tokens": 0,
+                                "output_tokens": 75,
+                                "content": "Two",
+                                "tool_calls": [],
+                            }
+                        )
+                        + "\n"
+                    )
+                conn = sqlite3.connect(str(db_path))
+                try:
+                    conn.execute(
+                        "UPDATE conversation_summaries SET last_modified_time = ?, step_count = ? WHERE conversation_id = ?",
+                        ("2026-12-02 01:05:00", 3, cid_live),
+                    )
+                    conn.commit()
+                finally:
+                    conn.close()
+                db_ns = db_path.stat().st_mtime_ns + 10_000_000
+                os.utime(db_path, ns=(db_ns, db_ns))
+
+                self.assertTrue(eng.refresh_if_changed(target_id=cid_arch))
+                self.assertEqual(eng.get_metrics(cid_live, refresh=False)["totals"]["output_tokens"], 125)
+            finally:
+                eng.close()
+
+            # Verify >100 .pbtxt gating avoids full scandir on unchanged directory mtime while updating hot IDs
+            ann_dir = app_data / "annotations"
+            ann_dir.mkdir(parents=True, exist_ok=True)
+            for idx in range(105):
+                (ann_dir / f"33333333-0000-0000-0000-{idx:012d}.pbtxt").write_text(
+                    f'title:"Conv {idx}"\n', encoding="utf-8"
+                )
+            hot_cid = "33333333-0000-0000-0000-000000000007"
+            cold_cid = "33333333-0000-0000-0000-000000000008"
+            meta_idx = MetadataIndex(app_data, projects_dir)
+            meta_idx.refresh_if_changed(force_full=True)
+            self.assertEqual(meta_idx.conversations[hot_cid].title, "Conv 7")
+
+            hot_path = ann_dir / f"{hot_cid}.pbtxt"
+            cold_path = ann_dir / f"{cold_cid}.pbtxt"
+            hot_path.write_text('title:"Hot Renamed"\n', encoding="utf-8")
+            os.utime(hot_path, ns=(hot_path.stat().st_mtime_ns + 5_000_000, hot_path.stat().st_mtime_ns + 5_000_000))
+            cold_path.write_text('title:"Cold Renamed"\n', encoding="utf-8")
+            os.utime(cold_path, ns=(cold_path.stat().st_mtime_ns + 5_000_000, cold_path.stat().st_mtime_ns + 5_000_000))
+
+            real_scandir = os.scandir
+
+            def _guarded_scandir(path):
+                if Path(path) == ann_dir:
+                    raise AssertionError("unexpected scandir on annotations")
+                return real_scandir(path)
+
+            with patch("agy_metrics.metadata.os.scandir", side_effect=_guarded_scandir):
+                meta_idx.refresh_if_changed(hot_ids={hot_cid}, force_full=False)
+            self.assertEqual(meta_idx.conversations[hot_cid].title, "Hot Renamed")
+            self.assertEqual(meta_idx.conversations[cold_cid].title, "Conv 8")
 
 
 if __name__ == "__main__":

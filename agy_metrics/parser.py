@@ -24,6 +24,9 @@ from .models import (
     _RawGenericStep,
     _RawPlannerStep,
     _SUMMARY_TAG_RE,
+    _SYSTEM_MESSAGE_OPEN_RE,
+    _USER_REQUEST_RE,
+    _USER_SETTINGS_CHANGE_RE,
     _UUID_RE,
     _extract_base_model_from_orchestrator,
     _extract_user_title_and_text,
@@ -53,6 +56,47 @@ def _clean_unprefixed_model(raw: str) -> str:
             break
         clean = stripped
     return clean
+
+
+def _extract_system_message_body(content: str) -> str:
+    """Return the payload following the outer `<SYSTEM_MESSAGE>` header, skipping wrappers."""
+    m = _SYSTEM_MESSAGE_OPEN_RE.search(content)
+    if m:
+        return content[m.end() :].lstrip()
+    return content.lstrip()
+
+
+def _extract_model_selection_change(step_type: str, content: str) -> str:
+    """Extract an authentic Model Selection change, ignoring quoted prose and `[Message]` payloads."""
+    if step_type == "SYSTEM_MESSAGE":
+        body = _extract_system_message_body(content)
+        if body.startswith("[Message]"):
+            return ""
+        blocks = _USER_SETTINGS_CHANGE_RE.findall(body)
+        if blocks:
+            for block in reversed(blocks):
+                m = _MODEL_CHANGE_RE.search(block)
+                if m:
+                    return m.group(1).strip()
+            return ""
+        if body.startswith("The user changed setting"):
+            m = _MODEL_CHANGE_RE.search(body)
+            return m.group(1).strip() if m else ""
+        return ""
+
+    if step_type == "USER_INPUT":
+        non_req = _USER_REQUEST_RE.sub("", content)
+        blocks = _USER_SETTINGS_CHANGE_RE.findall(non_req)
+        if blocks:
+            for block in reversed(blocks):
+                m = _MODEL_CHANGE_RE.search(block)
+                if m:
+                    return m.group(1).strip()
+            return ""
+        m = _MODEL_CHANGE_RE.search(non_req)
+        return m.group(1).strip() if m else ""
+
+    return ""
 
 
 def resolve_step_attribution(
@@ -170,7 +214,12 @@ def promote_to_orchestrator(
             if (conv.transcript_model and _is_orchestrator_name(conv.transcript_model))
             else "Orchestrator"
         )
-        start_idx = max(0, min(conv.turn_start_step_idx, len(conv.raw_steps)))
+        anchor_idx = (
+            conv.model_segment_start_step_idx
+            if backfill_role == "Planner"
+            else conv.turn_start_step_idx
+        )
+        start_idx = max(0, min(anchor_idx, len(conv.raw_steps)))
         for i in range(len(conv.raw_steps) - 1, start_idx - 1, -1):
             raw = conv.raw_steps[i]
             if (
@@ -191,6 +240,8 @@ def promote_to_orchestrator(
                     and not _is_unattributed_model(inner)
                     and not _is_orchestrator_name(inner)
                 ):
+                    if backfill_role == "Planner" and eff_planner and inner != eff_planner:
+                        break
                     if backfill_role == "Executor":
                         raw.model_name = f"Executor · {inner}"
                         raw.counterfactual_model = conv.orchestrator_planner_model
@@ -391,11 +442,11 @@ def process_transcript_step(
 
     if step_type in ("USER_INPUT", "SYSTEM_MESSAGE"):
         content = str(step.get("content") or "")
-        m_model = _MODEL_CHANGE_RE.search(content)
-        if m_model:
-            new_model = m_model.group(1).strip()
+        new_model = _extract_model_selection_change(step_type, content)
+        if new_model:
             conv.transcript_model = new_model
             conv.last_step_raw_model = ""
+            conv.model_segment_start_step_idx = len(conv.raw_steps)
             if _is_orchestrator_name(new_model):
                 conv.orchestrator_active = True
                 conv.orchestrator_phase = "Planner"
@@ -424,9 +475,10 @@ def process_transcript_step(
                 conv.title = title
             conv.user_chars += len(clean_text)
         else:
-            if "Plan mode is off: this turn runs on the execution model" in content:
+            sys_body = _extract_system_message_body(content)
+            if sys_body.startswith("Plan mode is off: this turn runs on the execution model"):
                 promote_to_orchestrator(conv, "Executor", backfill_role="Planner")
-            elif "[plan review]" in content or "[plan review due]" in content:
+            elif sys_body.startswith("[plan review]") or sys_body.startswith("[plan review due]"):
                 promote_to_orchestrator(conv, "Planner", backfill_role="Executor")
 
     elif step_type == "ERROR_MESSAGE":
@@ -1937,6 +1989,7 @@ def link_subagents(
     for conv in conversations.values():
         conv.parent_id = None
         conv.nesting_depth = 0
+        conv.external_child_subagents.clear()
 
     pending_hints: dict[str, str] = {}
     for parent in conversations.values():
@@ -1970,7 +2023,10 @@ def link_subagents(
                 child.external_title
                 or (f"Subagent · {child.agent_name}" if child.agent_name else "Subagent")
             )
-            parent.child_subagents.setdefault(child.conversation_id, fallback_role)
+            if child.conversation_id not in parent.child_subagents:
+                parent.external_child_subagents.setdefault(
+                    child.conversation_id, fallback_role
+                )
             if (
                 not child.fallback_model_hint
                 and not _is_unattributed_model(parent.current_model_name)
@@ -2030,15 +2086,16 @@ def collect_descendant_subagents(
     queue: deque[ConversationState] = deque([root])
     while queue:
         parent = queue.popleft()
-        for sub_id, sub_role in parent.child_subagents.items():
-            if sub_id in visited:
-                continue
-            visited.add(sub_id)
-            model_hint = parent.child_subagent_models.get(sub_id, "")
-            out.append((sub_id, sub_role, model_hint))
-            child = conversations.get(sub_id)
-            if child is not None:
-                queue.append(child)
+        for sub_map in (parent.child_subagents, parent.external_child_subagents):
+            for sub_id, sub_role in sub_map.items():
+                if sub_id in visited:
+                    continue
+                visited.add(sub_id)
+                model_hint = parent.child_subagent_models.get(sub_id, "")
+                out.append((sub_id, sub_role, model_hint))
+                child = conversations.get(sub_id)
+                if child is not None:
+                    queue.append(child)
     return out
 
 

@@ -276,6 +276,10 @@ export function renderByModel(byModel, totals, colorMap, callbacks) {
     const tr = document.createElement('tr');
     const stepTitle = bm.steps_count + ' ' + plural(bm.steps_count, 'step') + (bm.compaction_steps_count ? (' (incl. ' + bm.compaction_steps_count + ' compaction)') : '');
     const bmVal = bm.valuation;
+    const depTip = (bmVal && bmVal.deprecated_note) || 'Removed from Antigravity; kept for historical sessions';
+    const depBadge = (bmVal && bmVal.deprecated)
+      ? (' <span class="pill legacy" title="' + esc(depTip) + '">legacy</span>')
+      : '';
     const costTip = (bmVal && bmVal.status === 'priced')
       ? (' · Paygo: ' + fmtUsd(bmVal.cost_usd) + ' (' + fmtCredits(bmVal.credits) + ')')
       : '';
@@ -283,6 +287,7 @@ export function renderByModel(byModel, totals, colorMap, callbacks) {
     tr.title = bm.model_name + (bm.is_active ? ' (active)' : '') + ' · ' + stepTitle + fitTip + costTip + ' · Click to filter';
     tr.innerHTML =
       '<td><span class="model-badge"><span class="model-dot" style="background:' + esc(color) + '"></span><span>' + esc(shortModelName(bm.model_name)) + '</span></span>' +
+      depBadge +
       (bm.is_active ? ' <span class="muted" title="Active model">★</span>' : '') + '</td>' +
       '<td class="mono num" title="' + esc(stepTitle) + '">' + esc(bm.steps_count) + '</td>' +
       '<td class="mono num" title="' + esc(inputTitle) + '">' + esc(fmtCompact(bm.gross_input_tokens)) + ' <span class="muted">(' + esc(fmtPct(bm.cache_hit_pct)) + ')</span></td>' +
@@ -1754,7 +1759,7 @@ export function renderValuationCard(m, selectedModelEntry, isAllMode) {
     const mvMeta = selectedModelEntry.valuation || {};
     titleEl.textContent = 'Paygo & AI Credits · ' + shortModelName(selectedModelEntry.model_name);
     subEl.textContent = mvMeta.matched_label
-      ? ('Matched: ' + mvMeta.matched_label + ((mvMeta.source === 'override' || mvMeta.source === 'custom') ? (' (' + mvMeta.source + ')') : ''))
+      ? ('Matched: ' + mvMeta.matched_label + (mvMeta.deprecated ? ' · legacy' : '') + ((mvMeta.source === 'override' || mvMeta.source === 'custom') ? (' (' + mvMeta.source + ')') : ''))
       : '';
     customBadge.style.display = (mvMeta.source === 'override' || mvMeta.source === 'custom') ? '' : 'none';
 

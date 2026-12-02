@@ -51,8 +51,9 @@
   --m-select-fg: var(--fb-fg);
   --m-hover: color-mix(in srgb, var(--m-fg) 6%, transparent);
   --m-selected: color-mix(in srgb, var(--m-primary) 14%, transparent);
-  --m-font: var(--font-family, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif);
-  --m-mono: var(--editor-font-family, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
+  --m-font: var(--font-family, var(--vscode-font-family, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif));
+  --m-mono: var(--editor-font-family, var(--vscode-editor-font-family, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace));
+  --m-font-scale: 1;
 }
 
 :root[data-theme="light"] {
@@ -128,7 +129,7 @@ html {
 }
 body {
   margin: 0;
-  padding: 12px;
+  padding: 12px 12px 76px;
   font-family: var(--m-font);
   font-size: 13px;
   line-height: 1.45;
@@ -143,6 +144,7 @@ body {
   display: flex;
   flex-direction: column;
   gap: 10px;
+  zoom: var(--m-font-scale, 1);
 }
 .card {
   background: var(--m-card);
@@ -232,6 +234,10 @@ button.pill:hover {
 .pill.compact {
   border-color: var(--chart-compaction);
   color: var(--chart-compaction);
+}
+.pill.legacy {
+  color: var(--m-muted);
+  border-style: dashed;
 }
 .section-head .pill {
   font-size: 11px;
@@ -578,6 +584,26 @@ td .pill {
   color: var(--m-muted);
   font-size: 10px;
   line-height: 1.45;
+}
+.scope-more-btn,
+.scope-archived-btn {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--m-muted);
+  font-family: inherit;
+  font-size: 11px;
+  text-align: left;
+  padding: 4px 8px 4px 28px;
+  border-radius: 5px;
+  cursor: pointer;
+}
+.scope-more-btn:hover,
+.scope-archived-btn:hover {
+  color: var(--m-fg);
+  background: var(--m-hover);
 }
 .scope-empty {
   padding: 10px 8px;

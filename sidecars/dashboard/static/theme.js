@@ -4,6 +4,7 @@ export const THEME_STORAGE_KEY = 'agy_metrics.theme';
 const VALID_TOKEN_NAME = /^--[a-z0-9-]{1,40}$/;
 
 let hostPostScheme = null;
+let hostPostFontSizePx = null;
 let colorProbeCtx = null;
 let colorProbeReady = false;
 let onThemeChangedCb = null;
@@ -196,6 +197,76 @@ function resolveAutoScheme() {
   );
 }
 
+function parsePxValue(raw) {
+  if (typeof raw === 'number') {
+    return (isFinite(raw) && raw >= 8 && raw <= 32) ? raw : null;
+  }
+  if (typeof raw !== 'string') return null;
+  const s = raw.trim();
+  if (!s) return null;
+  const m = s.match(/^(-?\d+(?:\.\d+)?)\s*(?:px)?$/i);
+  if (!m) return null;
+  const n = Number(m[1]);
+  return (isFinite(n) && n >= 8 && n <= 32) ? n : null;
+}
+
+export function detectHostFontSize() {
+  const root = document.documentElement;
+  const cs = typeof getComputedStyle === 'function' ? getComputedStyle(root) : null;
+  const candidates = [
+    '--font-size',
+    '--ui-font-size',
+    '--base-font-size',
+    '--app-font-size',
+    '--chat-font-size',
+    '--vscode-font-size'
+  ];
+  for (let i = 0; i < candidates.length; i++) {
+    const k = candidates[i];
+    const raw = cs ? cs.getPropertyValue(k).trim() : '';
+    const px = parsePxValue(raw);
+    if (px !== null) {
+      return { px: px, source: k };
+    }
+  }
+  if (hostPostFontSizePx !== null) {
+    return { px: hostPostFontSizePx, source: 'postMessage' };
+  }
+  if (typeof window !== 'undefined' && window.location) {
+    const qp = new URLSearchParams(window.location.search);
+    const urlRaw = qp.get('fontSize') || qp.get('font_size');
+    const urlPx = parsePxValue(urlRaw);
+    if (urlPx !== null) {
+      return { px: urlPx, source: 'url' };
+    }
+  }
+  if (root && root.style && root.style.fontSize) {
+    const rootPx = parsePxValue(root.style.fontSize);
+    if (rootPx !== null) {
+      return { px: rootPx, source: ':root style' };
+    }
+  }
+  return { px: null, source: 'default' };
+}
+
+function syncFontScale() {
+  const root = document.documentElement;
+  const info = detectHostFontSize();
+  const scale = info.px !== null
+    ? Math.max(0.85, Math.min(1.25, Math.round((info.px / 14) * 1000) / 1000))
+    : 1;
+  const prevSuppress = suppressThemeObserver;
+  suppressThemeObserver = true;
+  try {
+    const nextVal = String(scale);
+    if (root && root.style && root.style.getPropertyValue('--m-font-scale') !== nextVal) {
+      root.style.setProperty('--m-font-scale', nextVal);
+    }
+  } finally {
+    suppressThemeObserver = prevSuppress;
+  }
+}
+
 function updateThemeButton(mode, resolved) {
   const btn = document.getElementById('themeBtn');
   if (!btn) return;
@@ -226,6 +297,7 @@ export function syncTheme() {
     resolved = resolveAutoScheme();
   }
   root.dataset.theme = resolved;
+  syncFontScale();
   syncSelectColors(mode, resolved);
   updateThemeButton(mode, resolved);
   if (onThemeChangedCb) onThemeChangedCb();
@@ -271,6 +343,11 @@ export function applyHostMessage(raw) {
       const lower = rawScheme.toLowerCase();
       if (lower.indexOf('dark') !== -1) hostPostScheme = 'dark';
       else if (lower.indexOf('light') !== -1) hostPostScheme = 'light';
+    }
+    const rawFont = msg.fontSize != null ? msg.fontSize : (msg.uiFontSize != null ? msg.uiFontSize : msg.baseFontSize);
+    const parsedFont = parsePxValue(rawFont);
+    if (parsedFont !== null) {
+      hostPostFontSizePx = parsedFont;
     }
     syncTheme();
   } finally {

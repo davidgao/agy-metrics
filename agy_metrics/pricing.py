@@ -102,6 +102,8 @@ class EffectiveEntry:
     future_effective_date: str | None
     has_future_change: bool
     match_any: tuple[str, ...] = ()
+    deprecated: bool = False
+    deprecated_note: str = ""
 
 
 @dataclass(frozen=True)
@@ -270,6 +272,8 @@ class PricingCatalog:
                         continue
                     label = str(item.get("label") or cid).strip()
                     pool = str(item.get("pool") or "gemini").strip().lower()
+                    deprecated = bool(item.get("deprecated", False))
+                    deprecated_note = str(item.get("deprecated_note") or "").strip()
                     raw_match = item.get("match_any") or []
                     match_any = tuple(
                         str(p).strip().lower()
@@ -317,6 +321,8 @@ class PricingCatalog:
                         future_effective_date=eff_d,
                         has_future_change=has_fut,
                         match_any=match_any,
+                        deprecated=deprecated,
+                        deprecated_note=deprecated_note,
                     )
                     entries.append(eff)
                     by_id[cid] = eff
@@ -619,6 +625,8 @@ class PricingCatalog:
                         if res.counterfactual_planner is not None
                         else None
                     ),
+                    "deprecated": False,
+                    "deprecated_note": "",
                 }
 
             eff = res.entry
@@ -671,6 +679,8 @@ class PricingCatalog:
                 "orchestrator_savings_usd": orch_sav,
                 "orchestrator_future_savings_usd": orch_fut_sav,
                 "counterfactual_label": cf_label,
+                "deprecated": eff.deprecated,
+                "deprecated_note": eff.deprecated_note,
             }
 
     def value_model_rows(
@@ -1281,6 +1291,8 @@ class PricingCatalog:
                             "has_future_change": eff.has_future_change,
                             "upcoming_rates": upcoming_out,
                             "source": eff.source,
+                            "deprecated": eff.deprecated,
+                            "deprecated_note": eff.deprecated_note,
                         }
                     )
 

@@ -38,6 +38,8 @@ from .pricing import PricingCatalog
 from .roofline import aggregate_steps, empty_totals
 from .storage import MetricsStore
 
+_FULL_SWEEP_INTERVAL_S = 60.0
+
 __all__ = [
     "ALL_CONVERSATIONS_ID",
     "PROJECT_SCOPE_PREFIX",
@@ -420,6 +422,7 @@ class MetricsEngine:
                 c.project_name,
                 c.agent_name,
                 c.nesting_depth,
+                c.archived,
             )
             for cid, c in self._conversations.items()
         }
@@ -434,12 +437,14 @@ class MetricsEngine:
                 conv.external_parent_id = ext.parent_id
                 conv.external_project_id = ext.project_id
                 conv.external_workspace_paths = list(ext.workspace_paths)
+                conv.archived = bool(ext.archived)
             else:
                 conv.external_title = ""
                 conv.agent_name = ""
                 conv.external_parent_id = ""
                 conv.external_project_id = ""
                 conv.external_workspace_paths = []
+                conv.archived = False
 
         self._link_subagents()
 
@@ -463,13 +468,19 @@ class MetricsEngine:
                 parent = self._conversations.get(conv.parent_id)
                 role = ""
                 if parent is not None:
-                    role = parent.child_subagents.get(conv.conversation_id, "")
-                    if not role:
-                        low_cid = conv.conversation_id.lower()
-                        for k, v in parent.child_subagents.items():
-                            if k.lower() == low_cid:
-                                role = v
-                                break
+                    for sub_map in (
+                        parent.child_subagents,
+                        parent.external_child_subagents,
+                    ):
+                        role = sub_map.get(conv.conversation_id, "")
+                        if not role:
+                            low_cid = conv.conversation_id.lower()
+                            for k, v in sub_map.items():
+                                if k.lower() == low_cid:
+                                    role = v
+                                    break
+                        if role:
+                            break
                 if role and role != "Subagent":
                     conv.title = role
                 elif conv.prompt_title:
@@ -507,6 +518,7 @@ class MetricsEngine:
                 conv.project_name,
                 conv.agent_name,
                 conv.nesting_depth,
+                conv.archived,
             )
             old = prev_snap.get(cid)
             if old != cur:
@@ -528,8 +540,6 @@ class MetricsEngine:
             changed = latest_changed
             if self._pricing.refresh_if_changed():
                 changed = True
-            if self._metadata.refresh_if_changed():
-                changed = True
             latest_cid = (
                 str(self._latest_record.get("conversation_id") or "")
                 if self._latest_record
@@ -541,6 +551,16 @@ class MetricsEngine:
                 or target_id.startswith(PROJECT_SCOPE_PREFIX)
             )
             real_target_id = None if is_aggregate_target else target_id
+            hot_meta_ids = set(self._hot_conv_ids.keys())
+            if latest_cid:
+                hot_meta_ids.add(latest_cid)
+            if real_target_id:
+                hot_meta_ids.add(real_target_id)
+            if self._metadata.refresh_if_changed(
+                hot_ids=hot_meta_ids, force_full=not self._initial_scan_done
+            ):
+                changed = True
+            dirty_meta_ids = self._metadata.consume_dirty_ids()
             now_mono = time.monotonic()
             now_ms = int(time.time() * 1000)
 
@@ -548,7 +568,8 @@ class MetricsEngine:
                 self._safe_dir_mtime_ns(self.brain_dir),
                 self._safe_dir_mtime_ns(self.state_dir / "conversations"),
             )
-            sweep_interval = 2.5 if fast_poll else 2.0
+            _ = fast_poll
+            sweep_interval = _FULL_SWEEP_INTERVAL_S
             do_full_sweep = (
                 not self._initial_scan_done
                 or cur_dir_mtimes != self._dir_mtimes
@@ -587,6 +608,23 @@ class MetricsEngine:
                 candidate_ids = set(self._hot_conv_ids.keys())
                 candidate_ids.update(self._expand_related_ids(latest_cid))
                 candidate_ids.update(self._expand_related_ids(real_target_id))
+                for dcid in dirty_meta_ids:
+                    if not dcid or not _SAFE_CONV_RE.fullmatch(dcid):
+                        continue
+                    logs_dir = (
+                        self.brain_dir / dcid / ".system_generated" / "logs"
+                    )
+                    has_files = (
+                        dcid in self._conversations
+                        or (logs_dir / "transcript_full.jsonl").is_file()
+                        or (logs_dir / "transcript.jsonl").is_file()
+                        or (
+                            self.state_dir / "conversations" / f"{dcid}.hooks.jsonl"
+                        ).is_file()
+                    )
+                    if has_files:
+                        candidate_ids.add(dcid)
+                        candidate_ids.update(self._expand_related_ids(dcid))
 
             def _cand_sort_key(cid: str) -> tuple[int, int, str]:
                 c_obj = self._conversations.get(cid)
@@ -803,6 +841,7 @@ class MetricsEngine:
                             self._conversations, c.conversation_id
                         ),
                         "nesting_depth": c.nesting_depth,
+                        "archived": bool(c.archived),
                     }
                     for c in ordered_items
                 ],

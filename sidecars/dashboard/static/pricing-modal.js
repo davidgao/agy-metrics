@@ -278,11 +278,15 @@ export function renderRatesDrawer(cfg, focusUnpriced, onUpdated) {
   (cfg.catalog || []).forEach(function (item) {
     const tr = document.createElement('tr');
     const tdName = document.createElement('td');
+    const depTip = item.deprecated_note || 'Removed from Antigravity; kept for historical sessions';
+    const depBadge = item.deprecated
+      ? (' <span class="pill legacy" title="' + esc(depTip) + '">legacy</span>')
+      : '';
     const futBadge = item.has_future_change && item.future_effective_date
       ? (' <span class="muted" title="Scheduled standard rates from ' + esc(item.future_effective_date) + ': ' + esc(fmtRate(item.future_rates.input) + ' / ' + fmtRate(item.future_rates.cache_read) + ' / ' + fmtRate(item.future_rates.output)) + '">→ ' + esc(item.future_effective_date) + '</span>')
       : '';
     const ovBadge = item.source === 'override' ? ' <span class="pill info">override</span>' : '';
-    tdName.innerHTML = '<span>' + esc(item.label) + '</span>' + futBadge + ovBadge;
+    tdName.innerHTML = '<span>' + esc(item.label) + '</span>' + depBadge + futBadge + ovBadge;
 
     const tdPool = document.createElement('td');
     tdPool.innerHTML = '<span class="muted">' + esc(item.pool === 'partner' ? '3rd-Party' : (item.pool === 'gemini' ? 'Google' : 'Custom')) + '</span>';

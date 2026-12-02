@@ -8,6 +8,8 @@ export const UNASSIGNED_PROJECT_ID = '__unassigned__';
 export const RECENT_STEPS_LIMIT = 5;
 export const HISTORY_AREA_THRESHOLD = 60;
 export const SCATTER_MAX_STEPS = 100;
+export const SCOPE_PROJECT_PAGE_SIZE = 20;
+export const SCOPE_PROJECT_PAGE_STEP = 30;
 
 export function isProjectScopeId(id) {
   return Boolean(typeof id === 'string' && id.indexOf(PROJECT_SCOPE_PREFIX) === 0);
@@ -68,7 +70,9 @@ export const state = {
   pricingConfig: null,
   scopeMenuOpen: false,
   scopeFilterQuery: '',
-  collapsedProjects: new Set(),
+  projectExpandOverrides: new Map(),
+  projectPageLimits: new Map(),
+  expandedArchivedProjects: new Set(),
   convsDataCache: null,
   lastScopeTreeSig: null
 };

@@ -27,6 +27,8 @@ python3 install.py
 
 Restart Antigravity Desktop once after installing, then open **AGY Metrics** in the Auxiliary Pane.
 
+> Using **Connect over SSH**? Run `python3 install.py` directly on the **remote Linux host** — Antigravity loads plugins from the remote host's `~/.gemini/` and relays the sidecar panel over SSH automatically.
+
 To upgrade an existing installation, check status, or uninstall:
 
 ```bash

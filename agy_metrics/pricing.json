@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-11-19",
+  "updated_at": "2026-12-01",
   "credits_per_usd": 100.0,
   "orchestrator": {
     "default_planner_id": "gemini-4-carbon",
@@ -13,13 +13,6 @@
       "pool": "gemini",
       "match_any": ["carbon"],
       "rates": {
-        "input": 2.0,
-        "cache_read": 0.1,
-        "output": 10.0
-      },
-      "upcoming_rates": {
-        "effective_date": "2026-12-01",
-        "label": "Standard rate",
         "input": 4.0,
         "cache_read": 0.2,
         "output": 20.0
@@ -30,14 +23,9 @@
       "label": "Gemini 4 Argon",
       "pool": "gemini",
       "match_any": ["argon"],
+      "deprecated": true,
+      "deprecated_note": "Removed from Antigravity; kept for historical sessions",
       "rates": {
-        "input": 2.0,
-        "cache_read": 0.1,
-        "output": 10.0
-      },
-      "upcoming_rates": {
-        "effective_date": "2026-12-01",
-        "label": "Standard rate",
         "input": 4.0,
         "cache_read": 0.2,
         "output": 20.0

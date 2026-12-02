@@ -22,7 +22,7 @@ _WINDOW_SECONDS = {
     "30d": 30.0 * 86400.0,
 }
 _MAX_HYDRATED_CONVS = 16
-_ROLLUP_SCHEMA_VERSION = 9
+_ROLLUP_SCHEMA_VERSION = 10
 
 _CHARS_PER_TOKEN = 3.8
 _FIT_MIN_WARM_STEPS = 4
@@ -55,9 +55,13 @@ _FIT_PREFILL_MIN_SPREAD = 40_000
 _FIT_PREFILL_HIGH_TOK = 25_000
 _FIT_PREFILL_MIN_HIGH_STEPS = 6
 _FIT_MIN_PREFILL_SLOPE_S_PER_TOK = 1e-6
-_LIVE_GENERATING_STALE_MS = 360_000
+_LIVE_GENERATING_STALE_MS = 900_000
 
 _USER_REQUEST_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL)
+_USER_SETTINGS_CHANGE_RE = re.compile(
+    r"<USER_SETTINGS_CHANGE>\s*(.*?)\s*</USER_SETTINGS_CHANGE>", re.DOTALL
+)
+_SYSTEM_MESSAGE_OPEN_RE = re.compile(r"(?:^|\n)<SYSTEM_MESSAGE>\s*\n?")
 _TAG_BLOCK_RE = re.compile(r"<([A-Za-z0-9_:-]+)>.*?</\1>", re.DOTALL)
 _TAG_SINGLE_RE = re.compile(r"<[^>]+>")
 _MODEL_CHANGE_RE = re.compile(
@@ -483,6 +487,7 @@ class ConversationState:
     pending_compaction_event: bool = False
     compacted_count: int = 0
     child_subagents: dict[str, str] = field(default_factory=dict)
+    external_child_subagents: dict[str, str] = field(default_factory=dict)
     child_subagent_models: dict[str, str] = field(default_factory=dict)
     parent_id: str | None = None
     is_subagent: bool = False
@@ -496,6 +501,7 @@ class ConversationState:
     orchestrator_planner_model: str = ""
     orchestrator_executor_model: str = ""
     turn_start_step_idx: int = 0
+    model_segment_start_step_idx: int = 0
     fallback_model_hint: str = ""
     status: str = "idle"
     generating_since_ms: int | None = None
@@ -528,6 +534,7 @@ class ConversationState:
     project_id: str = ""
     project_name: str = ""
     nesting_depth: int = 0
+    archived: bool = False
 
     def dehydrate(self) -> None:
         """Drop heavyweight step lists while keeping summary and cache metadata."""
@@ -561,6 +568,7 @@ class ConversationState:
         self.orchestrator_planner_model = ""
         self.orchestrator_executor_model = ""
         self.turn_start_step_idx = 0
+        self.model_segment_start_step_idx = 0
         self.steps.clear()
         self.last_checkpoint_epoch = None
         self.pending_error_steps = 0
@@ -596,6 +604,7 @@ class ConversationState:
         self.orchestrator_planner_model = ""
         self.orchestrator_executor_model = ""
         self.turn_start_step_idx = 0
+        self.model_segment_start_step_idx = 0
         self.prompt_title = ""
         self.title = self.external_title
         self.last_checkpoint_epoch = None

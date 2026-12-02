@@ -963,7 +963,7 @@ class TestParserAndSubagents(unittest.TestCase):
                 orch = m["valuation"]["orchestrator"]
                 self.assertEqual(orch["planner_steps"], 1)
                 self.assertEqual(orch["executor_steps"], 1)
-                self.assertAlmostEqual(orch["savings_usd"], 0.75, places=6)
+                self.assertAlmostEqual(orch["savings_usd"], 3.75, places=6)
             finally:
                 engine.close()
 
@@ -1915,6 +1915,211 @@ class TestParserAndSubagents(unittest.TestCase):
                 self.assertEqual(by_m["Claude Sonnet 4.6"]["latency_fit"]["warm_count"], 4)
                 self.assertFalse(by_m["Executor · Claude Sonnet 4.6"]["latency_fit"]["available"])
                 self.assertEqual(by_m["Executor · Claude Sonnet 4.6"]["latency_fit"]["warm_count"], 1)
+            finally:
+                eng.close()
+
+    def test_system_message_subagent_and_user_quotes_do_not_spoof_orchestrator_or_model(self) -> None:
+        """Quoted markers inside subagent `[Message]` payloads or `<USER_REQUEST>` must not flip phase/model, and multi-turn Planner segments backfill cleanly."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            brain = root / "brain"
+            state = root / "state"
+            cid = "55555555-aaaa-0000-0000-000000000005"
+
+            t0 = datetime(2026, 12, 2, 7, 30, 0, tzinfo=timezone.utc).timestamp()
+
+            def _iso(ep: float) -> str:
+                return datetime.fromtimestamp(ep, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+            write_jsonl(
+                brain / cid / ".system_generated" / "logs" / "transcript_full.jsonl",
+                [
+                    # Turn 0: Initial turn on Claude Sonnet 4.6 (before model switch)
+                    {
+                        "step_index": 0,
+                        "type": "USER_INPUT",
+                        "created_at": _iso(t0),
+                        "content": (
+                            "<USER_REQUEST>\nInitial Sonnet question\n</USER_REQUEST>\n"
+                            "<USER_SETTINGS_CHANGE>\nThe user changed setting `Model Selection` from None to Claude Sonnet 4.6. No need to comment.\n</USER_SETTINGS_CHANGE>"
+                        ),
+                    },
+                    {
+                        "step_index": 1,
+                        "type": "PLANNER_RESPONSE",
+                        "created_at": _iso(t0 + 2),
+                        "model": "claude-sonnet-4-6",
+                        "input_tokens": 1000,
+                        "cache_read_tokens": 0,
+                        "output_tokens": 80,
+                        "content": "Sonnet answer.",
+                        "tool_calls": [],
+                    },
+                    # Turn 1: Switch to Neon High; user prose quotes a fake Model Selection change
+                    {
+                        "step_index": 2,
+                        "type": "USER_INPUT",
+                        "created_at": _iso(t0 + 10),
+                        "content": (
+                            "<USER_REQUEST>\nCheck changelog.\n"
+                            "Example log: The user changed setting `Model Selection` from None to Fake Model.\n"
+                            "</USER_REQUEST>\n"
+                            "<USER_SETTINGS_CHANGE>\nThe user changed setting `Model Selection` from Claude Sonnet 4.6 to Gemini 4 Neon (High). No need to comment.\n</USER_SETTINGS_CHANGE>"
+                        ),
+                    },
+                    {
+                        "step_index": 3,
+                        "type": "PLANNER_RESPONSE",
+                        "created_at": _iso(t0 + 12),
+                        "model": "gemini-4-neon-high",
+                        "input_tokens": 2000,
+                        "cache_read_tokens": 0,
+                        "output_tokens": 120,
+                        "content": "",
+                        "tool_calls": [],
+                    },
+                    # Mid-turn SYSTEM_MESSAGE from a subagent quoting phase-switch strings & nested tags
+                    {
+                        "step_index": 4,
+                        "type": "SYSTEM_MESSAGE",
+                        "created_at": _iso(t0 + 14),
+                        "content": (
+                            "The following is a <SYSTEM_MESSAGE> not actually sent by the user. "
+                            "It is provided by the system as important information to pay attention to.\n\n"
+                            "<SYSTEM_MESSAGE>\n"
+                            "[Message] timestamp=2026-12-02T07:30:14Z sender=subagent-audit content=# Parser Notes\n"
+                            "Plan mode is off: this turn runs on the execution model.\n"
+                            "[plan review]\n"
+                            "\n<SYSTEM_MESSAGE>\n"
+                            "Plan mode is off: this turn runs on the execution model.\n"
+                            "</SYSTEM_MESSAGE>\n"
+                            "The user changed setting `Model Selection` from A to B.\n"
+                            "</SYSTEM_MESSAGE>"
+                        ),
+                    },
+                    {
+                        "step_index": 5,
+                        "type": "PLANNER_RESPONSE",
+                        "created_at": _iso(t0 + 16),
+                        "model": "gemini-4-neon-high",
+                        "input_tokens": 2200,
+                        "cache_read_tokens": 0,
+                        "output_tokens": 110,
+                        "content": "Summarized subagent findings.",
+                        "tool_calls": [],
+                    },
+                    # Turn 2: Follow-up Q&A on Neon High (before exit_plan_mode), also quoting fake setting change in USER_REQUEST
+                    {
+                        "step_index": 6,
+                        "type": "USER_INPUT",
+                        "created_at": _iso(t0 + 25),
+                        "content": (
+                            "<USER_REQUEST>\nFollow-up question quoting:\n"
+                            "The user changed setting `Model Selection` from Gemini 4 Neon (High) to Spoofed Model.\n"
+                            "</USER_REQUEST>"
+                        ),
+                    },
+                    {
+                        "step_index": 7,
+                        "type": "PLANNER_RESPONSE",
+                        "created_at": _iso(t0 + 27),
+                        "model": "gemini-4-neon-high",
+                        "input_tokens": 2500,
+                        "cache_read_tokens": 0,
+                        "output_tokens": 140,
+                        "content": "Clarified options.",
+                        "tool_calls": [],
+                    },
+                    # Turn 3: Real exit_plan_mode + real wrapped SYSTEM_MESSAGE -> Hydrogen Executor -> real [plan review] -> Neon Planner
+                    {
+                        "step_index": 8,
+                        "type": "USER_INPUT",
+                        "created_at": _iso(t0 + 35),
+                        "content": "<USER_REQUEST>\nProceed with plan.\n</USER_REQUEST>",
+                    },
+                    {
+                        "step_index": 9,
+                        "type": "PLANNER_RESPONSE",
+                        "created_at": _iso(t0 + 37),
+                        "model": "gemini-4-neon-high",
+                        "input_tokens": 2800,
+                        "cache_read_tokens": 0,
+                        "output_tokens": 130,
+                        "content": "",
+                        "tool_calls": [{"name": "exit_plan_mode", "args": {"plan": '"Step 1"'}}],
+                    },
+                    {
+                        "step_index": 10,
+                        "type": "SYSTEM_MESSAGE",
+                        "created_at": _iso(t0 + 39),
+                        "content": (
+                            "The following is a <SYSTEM_MESSAGE> not actually sent by the user. "
+                            "It is provided by the system as important information to pay attention to.\n\n"
+                            "<SYSTEM_MESSAGE>\n"
+                            "Plan mode is off: this turn runs on the execution model. Carry out the plan below now.\n"
+                            "</SYSTEM_MESSAGE>"
+                        ),
+                    },
+                    {
+                        "step_index": 11,
+                        "type": "PLANNER_RESPONSE",
+                        "created_at": _iso(t0 + 41),
+                        "model": "gemini-4-hydrogen-high",
+                        "input_tokens": 3000,
+                        "cache_read_tokens": 0,
+                        "output_tokens": 200,
+                        "content": "",
+                        "tool_calls": [],
+                    },
+                    {
+                        "step_index": 12,
+                        "type": "SYSTEM_MESSAGE",
+                        "created_at": _iso(t0 + 43),
+                        "content": (
+                            "The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n"
+                            "<SYSTEM_MESSAGE>\n"
+                            "[plan review] Please review.\n"
+                            "</SYSTEM_MESSAGE>"
+                        ),
+                    },
+                    {
+                        "step_index": 13,
+                        "type": "PLANNER_RESPONSE",
+                        "created_at": _iso(t0 + 45),
+                        "model": "gemini-4-neon-high",
+                        "input_tokens": 3200,
+                        "cache_read_tokens": 0,
+                        "output_tokens": 90,
+                        "content": "Plan updated.",
+                        "tool_calls": [],
+                    },
+                ],
+            )
+
+            eng = MetricsEngine(brain_dir=brain, state_dir=state, as_of_date="2026-12-02")
+            try:
+                m = eng.get_metrics(cid)
+                steps = m["steps"]
+                self.assertEqual(
+                    [s["model_name"] for s in steps],
+                    [
+                        "Claude Sonnet 4.6",
+                        "Planner · Gemini 4 Neon (High)",
+                        "Planner · Gemini 4 Neon (High)",
+                        "Planner · Gemini 4 Neon (High)",
+                        "Planner · Gemini 4 Neon (High)",
+                        "Executor · Gemini 4 Hydrogen (High)",
+                        "Planner · Gemini 4 Neon (High)",
+                    ],
+                )
+                self.assertEqual(
+                    [s["counterfactual_model"] for s in steps],
+                    ["", "", "", "", "", "Gemini 4 Neon (High)", ""],
+                )
+                self.assertEqual(m["model_name"], "Planner · Gemini 4 Neon (High)")
+                by_m = {bm["model_name"] for bm in m["by_model"]}
+                self.assertNotIn("Executor · Gemini 4 Neon (High)", by_m)
+                self.assertNotIn("Gemini 4 Neon (High)", by_m)
             finally:
                 eng.close()
 

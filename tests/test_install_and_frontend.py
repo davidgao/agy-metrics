@@ -348,6 +348,17 @@ class TestInstallAndFrontend(unittest.TestCase):
             "kpi-scope-note",
             "data-scope-match",
             "switchTarget(state.selectedConvId)",
+            ".pill.legacy",
+            "deprecated",
+            "--m-font-scale",
+            "zoom: var(--m-font-scale, 1)",
+            "detectHostFontSize",
+            "--vscode-font-family",
+            "--vscode-editor-font-family",
+            "SCOPE_PROJECT_PAGE_SIZE",
+            "scope-more-btn",
+            "scope-archived-btn",
+            "projectExpandOverrides",
         ):
             self.assertIn(required, combined, required)
 
@@ -371,6 +382,7 @@ class TestInstallAndFrontend(unittest.TestCase):
             "cache savings",
             "kv savings",
             "valCreditsFutureRow",
+            "hostProbeInfo",
         ):
             self.assertNotIn(forbidden, combined.lower() if forbidden.islower() else combined, forbidden)
 
@@ -487,6 +499,9 @@ class TestInstallAndFrontend(unittest.TestCase):
         self.assertEqual(mode_btn_rule.get("display"), "inline-flex")
         self.assertEqual(section_pill_rule.get("font-size"), "11px")
         self.assertEqual(val_model_pill_rule.get("font-weight"), "600")
+
+        body_rule = parse_rule("body")
+        self.assertEqual(body_rule.get("padding"), "12px 12px 76px")
 
 
 if __name__ == "__main__":

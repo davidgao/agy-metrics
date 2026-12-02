@@ -9,11 +9,20 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import time
 from typing import Any
 import urllib.parse
 
 _PBTXT_TITLE_DBL_RE = re.compile(r'(?:^|\s)title\s*:\s*"((?:\\.|[^"\\])*)"')
 _PBTXT_TITLE_SGL_RE = re.compile(r"(?:^|\s)title\s*:\s*'((?:\\.|[^'\\])*)'")
+_PBTXT_SIDE_Q_ID_RE = re.compile(
+    r'(?:^|\s)side_question_cascade_ids\s*:\s*"((?:\\.|[^"\\])*)"'
+)
+_PBTXT_SIDE_Q_TITLE_RE = re.compile(
+    r'side_question_titles\s*:\s*\{\s*key\s*:\s*"((?:\\.|[^"\\])*)"\s+value\s*:\s*"((?:\\.|[^"\\])*)"\s*\}'
+)
+_ANN_SMALL_CACHE_LIMIT = 100
+_ANN_FULL_SCAN_INTERVAL_S = 10.0
 _SIMPLE_ESCAPES = {
     "n": b"\n",
     "r": b"\r",
@@ -46,6 +55,7 @@ class ConversationExternalMeta:
     agent_name: str
     parent_id: str
     nesting_depth: int
+    archived: bool = False
 
 
 def uri_or_path_to_norm_path(raw: str | None) -> str:
@@ -141,6 +151,29 @@ def parse_pbtxt_title(raw_text: str) -> str:
     return _unescape_pbtxt_string(m.group(1))
 
 
+def parse_pbtxt_annotation(
+    raw_text: str,
+) -> tuple[str, tuple[str, ...], dict[str, str]]:
+    """Extract `(title, side_question_ids, side_question_titles)` from an annotation .pbtxt."""
+    if not raw_text:
+        return "", (), {}
+    title = parse_pbtxt_title(raw_text)
+    sq_ids: list[str] = []
+    seen_sq: set[str] = set()
+    for m in _PBTXT_SIDE_Q_ID_RE.finditer(raw_text):
+        val = _unescape_pbtxt_string(m.group(1))
+        if val and val not in seen_sq:
+            seen_sq.add(val)
+            sq_ids.append(val)
+    sq_titles: dict[str, str] = {}
+    for m in _PBTXT_SIDE_Q_TITLE_RE.finditer(raw_text):
+        key = _unescape_pbtxt_string(m.group(1))
+        val = _unescape_pbtxt_string(m.group(2))
+        if key and val:
+            sq_titles[key] = val
+    return title, tuple(sq_ids), sq_titles
+
+
 def _stat_tuple(path: Path) -> tuple[int, int, int]:
     try:
         st = path.stat()
@@ -192,10 +225,20 @@ class MetadataIndex:
         self._proj_file_cache: dict[str, tuple[tuple[int, int], ProjectMeta | None]] = {}
         self._db_sig: tuple[tuple[int, int, int], tuple[int, int, int]] | None = None
         self._db_mtime_ns: int = 0
-        self._db_rows: dict[str, tuple[str, str, tuple[str, ...], str, str, int]] = {}
-        self._ann_file_cache: dict[str, tuple[tuple[int, int], str, int]] = {}
+        self._db_rows: dict[
+            str, tuple[str, str, tuple[str, ...], str, str, int, str, int, bool]
+        ] = {}
+        self._ann_file_cache: dict[
+            str, tuple[tuple[int, int], str, int, tuple[str, ...], dict[str, str]]
+        ] = {}
         self._ann_titles: dict[str, tuple[str, int]] = {}
+        self._ann_side_questions: dict[str, tuple[str, str]] = {}
+        self._ann_dir_mtime_ns: int = 0
+        self._last_ann_full_scan_mono: float = 0.0
         self._prev_title_sources: dict[str, tuple[str, str]] = {}
+        self._prev_activity_sig: dict[str, tuple[str, int, str, bool]] = {}
+        self._has_baseline_activity: bool = False
+        self._dirty_cids: set[str] = set()
 
     def _refresh_projects(self) -> dict[str, ProjectMeta]:
         if not self.projects_dir.is_dir():
@@ -320,9 +363,13 @@ class MetadataIndex:
                 "agent_name",
                 "parent_conversation_id",
                 "nesting_depth",
+                "last_modified_time",
+                "step_count",
             )
             select_exprs = [
-                col if col in avail_cols else ("0" if col == "nesting_depth" else "''")
+                col
+                if col in avail_cols
+                else ("0" if col in ("nesting_depth", "step_count") else "''")
                 for col in wanted
             ]
             rows = conn.execute(
@@ -344,7 +391,35 @@ class MetadataIndex:
                         if pcid and ppid:
                             parent_map[pcid] = ppid
 
-            parsed_rows: dict[str, tuple[str, str, tuple[str, ...], str, str, int]] = {}
+            fts_meta: dict[str, tuple[bool, str]] = {}
+            if "conversations_fts" in tables:
+                f_cols = {
+                    str(r[1])
+                    for r in conn.execute("PRAGMA table_info(conversations_fts)").fetchall()
+                }
+                if "conversation_id" in f_cols:
+                    f_arch_col = "archived" if "archived" in f_cols else "0"
+                    f_title_col = "title" if "title" in f_cols else "''"
+                    for frow in conn.execute(
+                        f"SELECT conversation_id, {f_arch_col}, {f_title_col} FROM conversations_fts"
+                    ).fetchall():
+                        fcid = str(frow[0] or "").strip()
+                        if not fcid:
+                            continue
+                        try:
+                            f_arch = bool(int(frow[1] or 0))
+                        except (TypeError, ValueError):
+                            f_arch = bool(frow[1])
+                        f_title = str(frow[2] or "").strip()
+                        prev_arch, prev_title = fts_meta.get(fcid, (False, ""))
+                        fts_meta[fcid] = (
+                            prev_arch or f_arch,
+                            f_title or prev_title,
+                        )
+
+            parsed_rows: dict[
+                str, tuple[str, str, tuple[str, ...], str, str, int, str, int, bool]
+            ] = {}
             for row in rows:
                 cid = str(row[0] or "").strip()
                 if not cid:
@@ -358,6 +433,12 @@ class MetadataIndex:
                     depth = max(0, int(row[6] or 0))
                 except (TypeError, ValueError):
                     depth = 0
+                last_mod = str(row[7] or "").strip()
+                try:
+                    step_cnt = max(0, int(row[8] or 0))
+                except (TypeError, ValueError):
+                    step_cnt = 0
+                is_archived = fts_meta.get(cid, (False, ""))[0]
                 parsed_rows[cid] = (
                     title,
                     proj_id,
@@ -365,7 +446,29 @@ class MetadataIndex:
                     agent_name,
                     parent_id,
                     depth,
+                    last_mod,
+                    step_cnt,
+                    is_archived,
                 )
+
+            for pcid, ppid in parent_map.items():
+                if pcid not in parsed_rows:
+                    f_arch, f_title = fts_meta.get(pcid, (False, ""))
+                    parsed_rows[pcid] = (
+                        f_title,
+                        "",
+                        (),
+                        "btw",
+                        ppid,
+                        1,
+                        "",
+                        0,
+                        f_arch,
+                    )
+
+            for fcid, (f_arch, _f_title) in fts_meta.items():
+                if f_arch and fcid not in parsed_rows:
+                    parsed_rows[fcid] = ("", "", (), "", "", 0, "", 0, True)
 
             self._db_rows = parsed_rows
             self._db_mtime_ns = max(db_stat[2], wal_stat[2])
@@ -379,98 +482,201 @@ class MetadataIndex:
                 except sqlite3.Error:
                     pass
 
-    def _refresh_annotations(self) -> None:
+    def _read_ann_file(
+        self, path: Path, sig: tuple[int, int]
+    ) -> tuple[tuple[int, int], str, int, tuple[str, ...], dict[str, str]]:
+        try:
+            raw_text = path.read_text(encoding="utf-8", errors="replace")
+            title, sq_ids, sq_titles = parse_pbtxt_annotation(raw_text)
+        except OSError:
+            title, sq_ids, sq_titles = "", (), {}
+        return (sig, title, sig[0], sq_ids, sq_titles)
+
+    def _refresh_annotations(
+        self,
+        hot_ids: set[str] | None = None,
+        force_full: bool = False,
+    ) -> None:
         ann_dir = self.app_data_dir / "annotations"
         if not ann_dir.is_dir():
             self._ann_file_cache.clear()
             self._ann_titles.clear()
+            self._ann_side_questions.clear()
+            self._ann_dir_mtime_ns = 0
+            self._last_ann_full_scan_mono = 0.0
             return
 
-        seen_names: set[str] = set()
-        titles: dict[str, tuple[str, int]] = {}
         try:
-            with os.scandir(ann_dir) as it:
-                for entry in it:
-                    if not entry.name.endswith(".pbtxt") or not entry.is_file():
-                        continue
-                    seen_names.add(entry.name)
-                    try:
-                        st = entry.stat()
-                    except OSError:
-                        continue
-                    sig = (int(st.st_mtime_ns), int(st.st_size))
-                    cached = self._ann_file_cache.get(entry.name)
-                    if cached is not None and cached[0] == sig:
-                        title, mtime_ns = cached[1], cached[2]
-                    else:
-                        try:
-                            raw_text = Path(entry.path).read_text(
-                                encoding="utf-8", errors="replace"
-                            )
-                            title = parse_pbtxt_title(raw_text)
-                        except OSError:
-                            title = ""
-                        mtime_ns = int(st.st_mtime_ns)
-                        self._ann_file_cache[entry.name] = (sig, title, mtime_ns)
-                    if title:
-                        cid = entry.name[: -len(".pbtxt")]
-                        titles[cid] = (title, mtime_ns)
+            dir_mtime_ns = int(ann_dir.stat().st_mtime_ns)
         except OSError:
             return
 
-        for stale in set(self._ann_file_cache.keys()) - seen_names:
-            self._ann_file_cache.pop(stale, None)
-        self._ann_titles = titles
+        now_mono = time.monotonic()
+        do_full_scan = (
+            force_full
+            or self._last_ann_full_scan_mono == 0.0
+            or dir_mtime_ns != self._ann_dir_mtime_ns
+            or len(self._ann_file_cache) <= _ANN_SMALL_CACHE_LIMIT
+            or (now_mono - self._last_ann_full_scan_mono) >= _ANN_FULL_SCAN_INTERVAL_S
+        )
 
-    def refresh_if_changed(self) -> bool:
+        if do_full_scan:
+            seen_names: set[str] = set()
+            try:
+                with os.scandir(ann_dir) as it:
+                    for entry in it:
+                        if not entry.name.endswith(".pbtxt") or not entry.is_file():
+                            continue
+                        seen_names.add(entry.name)
+                        try:
+                            st = entry.stat()
+                        except OSError:
+                            continue
+                        sig = (int(st.st_mtime_ns), int(st.st_size))
+                        cached = self._ann_file_cache.get(entry.name)
+                        if cached is None or cached[0] != sig:
+                            self._ann_file_cache[entry.name] = self._read_ann_file(
+                                Path(entry.path), sig
+                            )
+            except OSError:
+                return
+            for stale in set(self._ann_file_cache.keys()) - seen_names:
+                self._ann_file_cache.pop(stale, None)
+            self._ann_dir_mtime_ns = dir_mtime_ns
+            self._last_ann_full_scan_mono = now_mono
+        elif hot_ids:
+            for cid in hot_ids:
+                if not cid:
+                    continue
+                fname = f"{cid}.pbtxt"
+                fpath = ann_dir / fname
+                try:
+                    st = fpath.stat()
+                except OSError:
+                    self._ann_file_cache.pop(fname, None)
+                    continue
+                sig = (int(st.st_mtime_ns), int(st.st_size))
+                cached = self._ann_file_cache.get(fname)
+                if cached is None or cached[0] != sig:
+                    self._ann_file_cache[fname] = self._read_ann_file(fpath, sig)
+
+        titles: dict[str, tuple[str, int]] = {}
+        side_questions: dict[str, tuple[str, str]] = {}
+        for fname, cached_entry in self._ann_file_cache.items():
+            parent_cid = fname[: -len(".pbtxt")]
+            _, title, mtime_ns, sq_ids, sq_titles = cached_entry
+            if title:
+                titles[parent_cid] = (title, mtime_ns)
+            for sq_id in sq_ids:
+                side_questions[sq_id] = (parent_cid, sq_titles.get(sq_id, ""))
+            for sq_id, sq_title in sq_titles.items():
+                if sq_id not in side_questions:
+                    side_questions[sq_id] = (parent_cid, sq_title)
+
+        self._ann_titles = titles
+        self._ann_side_questions = side_questions
+
+    def consume_dirty_ids(self) -> set[str]:
+        """Return and clear conversation IDs whose DB activity signature changed."""
+        dirty = set(self._dirty_cids)
+        self._dirty_cids.clear()
+        return dirty
+
+    def refresh_if_changed(
+        self,
+        hot_ids: set[str] | None = None,
+        force_full: bool = False,
+    ) -> bool:
         """Refresh external project, summary DB, and annotation metadata if files changed."""
         new_projects = self._refresh_projects()
         self._refresh_summaries_db()
-        self._refresh_annotations()
+        self._refresh_annotations(hot_ids=hot_ids, force_full=force_full)
 
         new_convs: dict[str, ConversationExternalMeta] = {}
         new_title_sources: dict[str, tuple[str, str]] = {}
-        all_cids = set(self._db_rows.keys()) | set(self._ann_titles.keys())
+        new_activity_sig: dict[str, tuple[str, int, str, bool]] = {}
+        all_cids = (
+            set(self._db_rows.keys())
+            | set(self._ann_titles.keys())
+            | set(self._ann_side_questions.keys())
+        )
         for cid in all_cids:
             db_entry = self._db_rows.get(cid)
             ann_entry = self._ann_titles.get(cid)
+            sq_entry = self._ann_side_questions.get(cid)
             db_title = db_entry[0] if db_entry is not None else ""
             ann_title = ann_entry[0] if ann_entry is not None else ""
             ann_mtime_ns = ann_entry[1] if ann_entry is not None else 0
-            new_title_sources[cid] = (db_title, ann_title)
+            sq_parent_id = sq_entry[0] if sq_entry is not None else ""
+            sq_title = sq_entry[1] if sq_entry is not None else ""
+            effective_ann_title = ann_title or sq_title
+            new_title_sources[cid] = (db_title, effective_ann_title)
 
-            if ann_title and db_title:
-                if ann_title == db_title:
-                    title = ann_title
+            if effective_ann_title and db_title:
+                if effective_ann_title == db_title:
+                    title = effective_ann_title
                 elif cid in self._prev_title_sources and cid in self.conversations:
                     prev_db, prev_ann = self._prev_title_sources[cid]
                     db_changed = db_title != prev_db
-                    ann_changed = ann_title != prev_ann
+                    ann_changed = effective_ann_title != prev_ann
                     if ann_changed and not db_changed:
-                        title = ann_title
+                        title = effective_ann_title
                     elif db_changed and not ann_changed:
                         title = db_title
                     elif ann_changed and db_changed:
                         title = (
-                            ann_title if ann_mtime_ns >= self._db_mtime_ns else db_title
+                            effective_ann_title
+                            if ann_mtime_ns >= self._db_mtime_ns
+                            else db_title
                         )
                     else:
                         title = self.conversations[cid].title
+                elif sq_title and not ann_title:
+                    title = sq_title
                 else:
-                    title = ann_title if ann_mtime_ns >= self._db_mtime_ns else db_title
+                    title = (
+                        effective_ann_title
+                        if ann_mtime_ns >= self._db_mtime_ns
+                        else db_title
+                    )
             else:
-                title = ann_title or db_title
+                title = effective_ann_title or db_title
 
             if db_entry is not None:
-                _, proj_id, ws_paths, agent_name, parent_id, depth = db_entry
+                (
+                    _,
+                    proj_id,
+                    ws_paths,
+                    agent_name,
+                    parent_id,
+                    depth,
+                    last_mod,
+                    step_cnt,
+                    is_archived,
+                ) = db_entry
             else:
-                proj_id, ws_paths, agent_name, parent_id, depth = (
+                proj_id, ws_paths, agent_name, parent_id, depth, last_mod, step_cnt, is_archived = (
                     "",
                     (),
                     "",
                     "",
                     0,
+                    "",
+                    0,
+                    False,
                 )
+
+            if not parent_id and sq_parent_id:
+                parent_id = sq_parent_id
+            if not agent_name and sq_parent_id:
+                agent_name = "btw"
+            if parent_id and depth <= 0:
+                depth = 1
+
+            act_sig = (last_mod, step_cnt, parent_id, is_archived)
+            new_activity_sig[cid] = act_sig
+            if self._has_baseline_activity and self._prev_activity_sig.get(cid) != act_sig:
+                self._dirty_cids.add(cid)
 
             new_convs[cid] = ConversationExternalMeta(
                 conversation_id=cid,
@@ -480,9 +686,12 @@ class MetadataIndex:
                 agent_name=agent_name,
                 parent_id=parent_id,
                 nesting_depth=depth,
+                archived=is_archived,
             )
 
         self._prev_title_sources = new_title_sources
+        self._prev_activity_sig = new_activity_sig
+        self._has_baseline_activity = True
         changed = new_projects != self.projects or new_convs != self.conversations
         if changed:
             self.projects = new_projects
