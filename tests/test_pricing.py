@@ -724,6 +724,84 @@ class TestPricing(unittest.TestCase):
             self.assertAlmostEqual(par_orch["inter_pool"]["absorbed"]["avoided_elsewhere_usd"], 4.50, places=6)
             self.assertAlmostEqual(par_orch["inter_pool"]["absorbed"]["net_savings_usd"], 1.50, places=6)
 
+    def test_orchestrator_suffix_worker_paren_and_opaque_slug_guards(self) -> None:
+        """Explicit suffix/worker-paren orchestrator labels price accurately; opaque slugs stay unpriced unless overridden."""
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "state"
+            cat = PricingCatalog(state_dir=state, as_of_date="2026-12-01")
+
+            res_neon_slug = cat.resolve_model("gemini-pro-orchestrator-neon")
+            self.assertEqual(res_neon_slug.status, "priced")
+            self.assertEqual(res_neon_slug.orchestrator_role, "planner")
+            assert res_neon_slug.entry is not None
+            self.assertEqual(res_neon_slug.entry.catalog_id, "gemini-4-neon")
+
+            res_sub_neon_slug = cat.resolve_model("Subagent · gemini-pro-orchestrator-neon")
+            self.assertEqual(res_sub_neon_slug.status, "priced")
+            self.assertIsNone(res_sub_neon_slug.orchestrator_role)
+            assert res_sub_neon_slug.entry is not None
+            self.assertEqual(res_sub_neon_slug.entry.catalog_id, "gemini-4-neon")
+
+            res_hydro_orch = cat.resolve_model(
+                "Gemini 4 Hydrogen (Orchestrator)",
+                counterfactual_model="Gemini 4 Neon (High)",
+            )
+            self.assertEqual(res_hydro_orch.status, "priced")
+            self.assertEqual(res_hydro_orch.orchestrator_role, "executor")
+            assert res_hydro_orch.entry is not None
+            self.assertEqual(res_hydro_orch.entry.catalog_id, "gemini-4-hydrogen")
+            assert res_hydro_orch.counterfactual_planner is not None
+            self.assertEqual(res_hydro_orch.counterfactual_planner.catalog_id, "gemini-4-neon")
+
+            for opaque_planner in (
+                "gemini-pro-orchestrator",
+                "Gemini Pro Orchestrator",
+                "Planner · Gemini Pro Orchestrator",
+                "Subagent · Gemini Pro Orchestrator",
+            ):
+                res_op = cat.resolve_model(opaque_planner)
+                self.assertEqual(res_op.status, "unpriced", opaque_planner)
+                self.assertIsNone(res_op.entry, opaque_planner)
+
+            for opaque_worker in (
+                "gemini-flash-worker-agy",
+                "Gemini Flash Worker",
+                "Executor · Gemini Flash Worker",
+                "Subagent · Gemini Flash Worker",
+            ):
+                res_ow = cat.resolve_model(
+                    opaque_worker, counterfactual_model="Gemini Pro Orchestrator"
+                )
+                self.assertEqual(res_ow.status, "unpriced", opaque_worker)
+                self.assertIsNone(res_ow.entry, opaque_worker)
+                self.assertIsNone(res_ow.counterfactual_planner, opaque_worker)
+
+            # Executor against an explicit opaque planner counterfactual does not fall back to Carbon
+            res_exec_vs_opaque = cat.resolve_model(
+                "Executor · Gemini 4 Hydrogen (High)",
+                counterfactual_model="Gemini Pro Orchestrator",
+            )
+            self.assertEqual(res_exec_vs_opaque.status, "priced")
+            assert res_exec_vs_opaque.entry is not None
+            self.assertEqual(res_exec_vs_opaque.entry.catalog_id, "gemini-4-hydrogen")
+            self.assertIsNone(res_exec_vs_opaque.counterfactual_planner)
+
+            # User custom pricing still takes precedence over opaque slug guards
+            cat.update_config(
+                {
+                    "action": "set_custom_model",
+                    "pattern": "Gemini Flash Worker",
+                    "label": "Custom Worker",
+                    "match_mode": "exact",
+                    "pool": "custom",
+                    "rates": {"input": 1.0, "cache_read": 0.1, "output": 5.0},
+                }
+            )
+            res_custom = cat.resolve_model("Gemini Flash Worker")
+            self.assertEqual(res_custom.status, "priced")
+            assert res_custom.entry is not None
+            self.assertEqual(res_custom.entry.label, "Custom Worker")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -14,10 +14,20 @@ from typing import Any
 
 _DEFAULT_BUNDLED_PATH = Path(__file__).resolve().parent / "pricing.json"
 _ORCH_PAREN_RE = re.compile(r"orchestrator\s*\(([^)]+)\)", re.IGNORECASE)
+_ORCH_SLUG_SUFFIX_RE = re.compile(r"^gemini-pro-orchestrator-(.+)$", re.IGNORECASE)
+_MODEL_PAREN_ORCH_RE = re.compile(r"^(.+?)\s*\(\s*orchestrator\s*\)$", re.IGNORECASE)
 _EXECUTOR_PHASE_RE = re.compile(r"(?:·|\b)executor\b", re.IGNORECASE)
 _PLANNER_PREFIX_RE = re.compile(r"^planner\s*·\s*(.+)$", re.IGNORECASE)
 _EXECUTOR_PREFIX_RE = re.compile(r"^executor\s*·\s*(.+)$", re.IGNORECASE)
+_SUBAGENT_PREFIX_RE = re.compile(r"^subagent\s*·\s*(.+)$", re.IGNORECASE)
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+_OPAQUE_PLANNER_NAMES = frozenset(
+    {"gemini-pro-orchestrator", "gemini pro orchestrator"}
+)
+_OPAQUE_WORKER_NAMES = frozenset(
+    {"gemini-flash-worker-agy", "gemini flash worker"}
+)
 
 _MAX_STR_LEN = 120
 _MAX_RATE = 100_000.0
@@ -409,6 +419,19 @@ class PricingCatalog:
                 or self._custom_raw
             )
 
+    @staticmethod
+    def _strip_any_role_prefix(text: str) -> tuple[str | None, str]:
+        s = text.strip()
+        for role, pat in (
+            ("planner", _PLANNER_PREFIX_RE),
+            ("executor", _EXECUTOR_PREFIX_RE),
+            ("subagent", _SUBAGENT_PREFIX_RE),
+        ):
+            m = pat.match(s)
+            if m:
+                return role, m.group(1).strip()
+        return None, s
+
     def _resolve_base_hint(self, hint: str) -> EffectiveEntry | None:
         hint_lower = hint.strip().lower()
         if not hint_lower:
@@ -456,6 +479,69 @@ class PricingCatalog:
                         counterfactual_planner=None,
                     )
 
+            role_prefix, inner = self._strip_any_role_prefix(raw)
+            inner_lower = inner.lower()
+            cf_raw = (counterfactual_model or "").strip()
+            cf_is_opaque = cf_raw.lower() in _OPAQUE_PLANNER_NAMES
+
+            if inner_lower in _OPAQUE_WORKER_NAMES:
+                cf_entry = (
+                    self._resolve_base_hint(cf_raw)
+                    if (role_prefix == "executor" and cf_raw and not cf_is_opaque)
+                    else None
+                )
+                return ModelResolution(
+                    status="unpriced",
+                    entry=None,
+                    orchestrator_role=(None if role_prefix == "subagent" else role_prefix),
+                    counterfactual_planner=cf_entry,
+                )
+
+            if inner_lower in _OPAQUE_PLANNER_NAMES:
+                return ModelResolution(
+                    status="unpriced",
+                    entry=None,
+                    orchestrator_role=(
+                        None if role_prefix == "subagent" else (role_prefix or "planner")
+                    ),
+                    counterfactual_planner=None,
+                )
+
+            m_mpo = _MODEL_PAREN_ORCH_RE.match(inner)
+            if m_mpo:
+                eff_role = (
+                    None if role_prefix == "subagent" else (role_prefix or "executor")
+                )
+                entry = self._resolve_base_hint(m_mpo.group(1).strip())
+                cf_entry = (
+                    self._resolve_base_hint(cf_raw)
+                    if (eff_role == "executor" and cf_raw and not cf_is_opaque)
+                    else None
+                )
+                return ModelResolution(
+                    status="priced" if entry is not None else "unpriced",
+                    entry=entry,
+                    orchestrator_role=eff_role,
+                    counterfactual_planner=cf_entry,
+                )
+
+            m_slug = _ORCH_SLUG_SUFFIX_RE.match(inner)
+            if m_slug:
+                eff_role = (
+                    None if role_prefix == "subagent" else (role_prefix or "planner")
+                )
+                planner_entry = self._resolve_base_hint(m_slug.group(1).strip())
+                return ModelResolution(
+                    status="priced" if planner_entry is not None else "unpriced",
+                    entry=planner_entry,
+                    orchestrator_role=eff_role,
+                    counterfactual_planner=(
+                        planner_entry
+                        if (planner_entry is not None and eff_role == "planner")
+                        else None
+                    ),
+                )
+
             m_plan = _PLANNER_PREFIX_RE.match(raw)
             if m_plan:
                 planner_entry = self._resolve_base_hint(m_plan.group(1).strip())
@@ -476,9 +562,10 @@ class PricingCatalog:
             m_exec = _EXECUTOR_PREFIX_RE.match(raw)
             if m_exec:
                 executor_entry = self._resolve_base_hint(m_exec.group(1).strip())
-                cf_raw = (counterfactual_model or "").strip()
                 if cf_raw:
-                    planner_entry = self._resolve_base_hint(cf_raw)
+                    planner_entry = (
+                        None if cf_is_opaque else self._resolve_base_hint(cf_raw)
+                    )
                 else:
                     planner_entry = self._bundled_by_id.get(self._default_planner_id)
                 if executor_entry is None:

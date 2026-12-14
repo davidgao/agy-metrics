@@ -50,6 +50,9 @@ def empty_totals() -> dict[str, Any]:
         "output_tokens": 0,
         "est_thinking_tokens": 0,
         "est_visible_tokens": 0,
+        "exact_thinking_steps_count": 0,
+        "ttfc_steps_count": 0,
+        "avg_ttfc_s": None,
         "total_tokens": 0,
         "inference_time_s": 0.0,
         "model_time_s": 0.0,
@@ -89,6 +92,16 @@ def aggregate_steps(
     sum_output = sum(s.output_tokens for s in steps)
     sum_thinking = sum(s.est_thinking_tokens for s in steps)
     sum_visible = sum(s.est_visible_tokens for s in steps)
+    exact_thinking_steps_count = sum(1 for s in steps if s.thinking_exact)
+    ttfc_vals = [
+        float(s.ttfc_s)
+        for s in steps
+        if s.step_kind != "checkpoint" and s.ttfc_s is not None and s.ttfc_s >= 0.0
+    ]
+    ttfc_steps_count = len(ttfc_vals)
+    avg_ttfc_s = (
+        round(sum(ttfc_vals) / ttfc_steps_count, 2) if ttfc_steps_count > 0 else None
+    )
 
     timed_steps = [s for s in steps if s.duration_s is not None and s.duration_s > 0]
     inference_time_s = round(
@@ -129,6 +142,9 @@ def aggregate_steps(
         "output_tokens": sum_output,
         "est_thinking_tokens": sum_thinking,
         "est_visible_tokens": sum_visible,
+        "exact_thinking_steps_count": exact_thinking_steps_count,
+        "ttfc_steps_count": ttfc_steps_count,
+        "avg_ttfc_s": avg_ttfc_s,
         "total_tokens": gross_input + sum_output,
         "inference_time_s": inference_time_s,
         "model_time_s": sum_model_time_s,

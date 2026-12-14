@@ -319,8 +319,10 @@ function renderMetrics(m) {
   document.getElementById('totHitPct').textContent = fmtPct(scopedTot.cache_hit_pct);
 
   document.getElementById('totOut').textContent = fmtCompact(scopedTot.output_tokens);
-  document.getElementById('totThink').textContent = '~' + fmtInt(scopedTot.est_thinking_tokens);
-  document.getElementById('totVis').textContent = '~' + fmtInt(scopedTot.est_visible_tokens);
+  const allThinkExact = (scopedTot.steps_count > 0 && scopedTot.exact_thinking_steps_count === scopedTot.steps_count);
+  const thinkPrefix = allThinkExact ? '' : '~';
+  document.getElementById('totThink').textContent = thinkPrefix + fmtInt(scopedTot.est_thinking_tokens);
+  document.getElementById('totVis').textContent = thinkPrefix + fmtInt(scopedTot.est_visible_tokens);
 
   const lastDurEl = document.getElementById('lastDur');
   lastDurEl.textContent = (scopedLast && scopedLast.duration_s != null) ? fmtStepDuration(scopedLast.duration_s) : '—';
@@ -332,7 +334,10 @@ function renderMetrics(m) {
     const lastRetryNote = scopedLast.retry_wait_s > 0
       ? (' · +' + fmtDuration(scopedLast.retry_wait_s) + fmtExactSecNote(scopedLast.retry_wait_s) + ' retry wait')
       : '';
-    lastDurEl.title = lastConvNote + 'Model inference: ' + scopedLast.duration_s + 's (' + srcLabel(scopedLast.duration_source) + ')' + lastRetryNote;
+    const lastTtfcNote = scopedLast.ttfc_s != null
+      ? (' · First chunk: ' + fmtStepDuration(scopedLast.ttfc_s))
+      : '';
+    lastDurEl.title = lastConvNote + 'Model inference: ' + scopedLast.duration_s + 's (' + srcLabel(scopedLast.duration_source) + ')' + lastTtfcNote + lastRetryNote;
   } else {
     lastDurEl.title = lastConvNote + 'Model inference duration unavailable';
   }
@@ -386,8 +391,9 @@ function renderMetrics(m) {
 
   const lastOutEl = document.getElementById('lastOut');
   lastOutEl.textContent = scopedLast ? (fmtInt(scopedLast.output_tokens) + ' tok') : '—';
+  const lastOutPref = (scopedLast && scopedLast.thinking_exact) ? '' : '~';
   lastOutEl.title = scopedLast
-    ? (lastConvNote + fmtInt(scopedLast.output_tokens) + ' output (~' + fmtInt(scopedLast.est_thinking_tokens) + ' thinking, ~' + fmtInt(scopedLast.est_visible_tokens) + ' visible + tools)')
+    ? (lastConvNote + fmtInt(scopedLast.output_tokens) + ' output (' + lastOutPref + fmtInt(scopedLast.est_thinking_tokens) + ' thinking, ' + lastOutPref + fmtInt(scopedLast.est_visible_tokens) + ' visible + tools)')
     : '';
 
   const sumModelEl = document.getElementById('sumModelTime');
@@ -566,8 +572,8 @@ function renderMetrics(m) {
     orderedSteps.length,
     visibleSteps.map(function (s) {
       return [
-        s.step_index, s.ordinal, s.model_name, s.total_context, s.output_tokens,
-        s.duration_s, s.est_delay_s, s.retry_wait_s, s.cost_usd, s.tool_exec_s,
+        s.step_index, s.ordinal, s.model_name, s.raw_model || '', s.total_context, s.output_tokens,
+        s.duration_s, s.ttfc_s != null ? s.ttfc_s : '', s.thinking_exact ? 1 : 0, s.est_delay_s, s.retry_wait_s, s.cost_usd, s.tool_exec_s,
         (s.tool_names || []).length
       ].join(',');
     }).join(';'),
@@ -625,13 +631,22 @@ function renderMetrics(m) {
 
     const stepTitle = 'Step #' + s.ordinal + ' (log index ' + s.step_index + ')' +
       (s.created_at ? (', recorded at ' + fmtLocalTime(s.created_at)) : '') + '. Click row to expand details.';
-    const modelTitle = s.model_name + (isCheckpoint ? ' (context compaction)' : '');
+    const modelTitle = s.model_name +
+      (isCheckpoint ? ' (context compaction)' : '') +
+      (s.raw_model ? (' · slug: ' + s.raw_model) : '');
     const ctxTitle = fmtInt(s.total_context) + ' total context tokens (' +
       fmtInt(s.cache_read_tokens) + ' cached read = ' + fmtPct(s.cache_hit_pct) + ' hit, ' +
       fmtInt(s.input_tokens) + ' uncached prefill)';
-    const outTitle = fmtInt(s.output_tokens) + ' output tokens (~' +
-      fmtInt(s.est_thinking_tokens) + ' est. thinking, ~' +
-      fmtInt(s.est_visible_tokens) + (isCheckpoint ? ' est. summary)' : ' est. visible + tools)');
+    const outTitle = s.thinking_exact
+      ? (fmtInt(s.output_tokens) + ' output tokens (' +
+        fmtInt(s.est_thinking_tokens) + ' thinking, ' +
+        fmtInt(s.est_visible_tokens) + (isCheckpoint ? ' summary)' : ' visible + tools)'))
+      : (fmtInt(s.output_tokens) + ' output tokens (~' +
+        fmtInt(s.est_thinking_tokens) + ' est. thinking, ~' +
+        fmtInt(s.est_visible_tokens) + (isCheckpoint ? ' est. summary)' : ' est. visible + tools)'));
+    const ttfcTipPart = s.ttfc_s != null
+      ? (' · First chunk: ' + fmtStepDuration(s.ttfc_s))
+      : '';
 
     const retryS = Number(s.retry_wait_s || 0);
     const stepFit = fitByModel[s.model_name] || null;
@@ -665,7 +680,7 @@ function renderMetrics(m) {
           roofNote = '~' + roofDelayS.toFixed(2) + 's roofline delay (vs ~' + sParts.expectedS.toFixed(2) + 's: ' + sParts.partsText + ')';
         }
         durTitle = 'Model inference: ' + infS + 's (' + srcLabel(s.duration_source) + ')' +
-          retryPart + ' · ' + roofNote + ' · Tool exec: ' + s.tool_exec_s + 's';
+          ttfcTipPart + retryPart + ' · ' + roofNote + ' · Tool exec: ' + s.tool_exec_s + 's';
       } else {
         let noDelayNote = 'speed roofline not yet available';
         if (s.cold_cache_spike) {
@@ -685,7 +700,7 @@ function renderMetrics(m) {
           durCellHtml = esc(fmtDuration(infS));
         }
         durTitle = 'Model inference: ' + infS + 's (' + srcLabel(s.duration_source) + ')' +
-          retryPart + ' · ' + noDelayNote + ' · Tool exec: ' + s.tool_exec_s + 's';
+          ttfcTipPart + retryPart + ' · ' + noDelayNote + ' · Tool exec: ' + s.tool_exec_s + 's';
       }
     }
 
@@ -719,11 +734,12 @@ function renderMetrics(m) {
       toolsCellHtml = 'reply';
     }
 
+    const stepThinkPref = s.thinking_exact ? '' : '~';
     tr.innerHTML =
       '<td class="mono" title="' + esc(stepTitle) + '">#' + esc(s.ordinal) + flagsHtml + '</td>' +
       '<td title="' + esc(modelTitle) + '"><span class="model-badge" title="' + esc(modelTitle) + '"><span class="model-dot" style="background:' + esc(mCol) + '"></span>' + switchTag + '<span>' + esc(shortModelName(s.model_name)) + '</span></span></td>' +
       '<td class="mono num" title="' + esc(ctxTitle) + '">' + esc(fmtCompact(s.total_context)) + ' <span class="muted">(' + esc(fmtPct(s.cache_hit_pct)) + ')</span></td>' +
-      '<td class="mono num" title="' + esc(outTitle) + '">' + esc(fmtInt(s.output_tokens)) + ' <span class="muted">(~' + esc(fmtInt(s.est_thinking_tokens)) + ')</span></td>' +
+      '<td class="mono num" title="' + esc(outTitle) + '">' + esc(fmtInt(s.output_tokens)) + ' <span class="muted">(' + stepThinkPref + esc(fmtInt(s.est_thinking_tokens)) + ')</span></td>' +
       '<td class="mono num" title="' + esc(durTitle) + '">' + durCellHtml + '</td>' +
       '<td class="mono num" title="' + esc(paygoTitle) + '">' + paygoCellHtml + '</td>' +
       '<td class="muted tools-cell" title="' + esc(toolsTitle) + '">' + toolsCellHtml + '</td>';
@@ -751,11 +767,17 @@ function renderMetrics(m) {
         (s.model_switched ? ' <span class="pill info">Model Switch</span>' : '') +
         (s.cold_cache_spike ? ' <span class="pill warn">❄ Cold Prefill</span>' : '') + '</span>'
       );
+      if (s.raw_model) {
+        detailItems.push('<span class="detail-item">Raw slug: <span class="mono">' + esc(s.raw_model) + '</span></span>');
+      }
       if (s.cost_usd != null) {
         detailItems.push('<span class="detail-item">Paygo: <span class="mono">' + esc(fmtUsd(s.cost_usd)) + ' (' + esc(fmtCredits(s.credits)) + ')</span></span>');
       }
       if (s.duration_s != null) {
         detailItems.push('<span class="detail-item">Inference: <span class="mono">' + esc(fmtStepDuration(s.duration_s)) + '</span></span>');
+      }
+      if (s.ttfc_s != null) {
+        detailItems.push('<span class="detail-item" title="Client-observed time to first streamed chunk (includes prefill, queue, and initial buffered tokens)">First chunk: <span class="mono">' + esc(fmtStepDuration(s.ttfc_s)) + '</span></span>');
       }
       if (detailParts) {
         detailItems.push('<span class="detail-item">Roofline: <span class="mono">~' + esc(detailParts.expectedS.toFixed(2)) + 's (' + esc(detailParts.partsText) + ')</span></span>');
@@ -780,7 +802,11 @@ function renderMetrics(m) {
       }
       detailItems.push('<span class="detail-item">Uncached: <span class="mono">' + esc(fmtInt(s.input_tokens)) + '</span></span>');
       detailItems.push('<span class="detail-item">Cached: <span class="mono">' + esc(fmtInt(s.cache_read_tokens)) + '</span></span>');
-      detailItems.push('<span class="detail-item">' + (isCheckpoint ? 'Summary est:' : 'Visible est:') + ' <span class="mono">~' + esc(fmtInt(s.est_visible_tokens)) + '</span></span>');
+      if (s.thinking_exact) {
+        detailItems.push('<span class="detail-item">' + (isCheckpoint ? 'Summary:' : 'Visible:') + ' <span class="mono">' + esc(fmtInt(s.est_visible_tokens)) + '</span></span>');
+      } else {
+        detailItems.push('<span class="detail-item">' + (isCheckpoint ? 'Summary est:' : 'Visible est:') + ' <span class="mono">~' + esc(fmtInt(s.est_visible_tokens)) + '</span></span>');
+      }
       detailItems.push('<span class="detail-item">Tool exec: <span class="mono">' + esc(fmtStepDuration(s.tool_exec_s)) + '</span></span>');
       detailItems.push('<span class="detail-item">Source: <span class="mono">' + esc(srcLabel(s.duration_source)) + '</span></span>');
       if (s.created_at) {

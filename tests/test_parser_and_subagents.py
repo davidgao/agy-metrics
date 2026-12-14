@@ -2123,6 +2123,261 @@ class TestParserAndSubagents(unittest.TestCase):
             finally:
                 eng.close()
 
+    def test_opaque_routing_slugs_legacy_vs_new_raw_model_and_calibrated_fallback(self) -> None:
+        """Legacy Orchestrator (<Base>) preserves Carbon; new opaque slugs stay unpriced; raw_model is preserved."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            brain = root / "brain"
+            state = root / "state"
+            cid_legacy = "66666666-1111-1111-1111-111111111111"
+            cid_new = "77777777-2222-2222-2222-222222222222"
+            cid_btw = "88888888-3333-3333-3333-333333333333"
+            cid_tiered = "99999999-4444-4444-4444-444444444444"
+
+            # 1. Legacy Orchestrator (Carbon) with opaque step slugs keeps Orchestrator (Carbon) · Planner / Executor
+            write_jsonl(
+                brain / cid_legacy / ".system_generated" / "logs" / "transcript_full.jsonl",
+                [
+                    {
+                        "step_index": 0,
+                        "type": "USER_INPUT",
+                        "created_at": "2026-11-16T10:00:00Z",
+                        "content": "<USER_REQUEST>\nLegacy orch\n</USER_REQUEST>\n<USER_SETTINGS_CHANGE>\nThe user changed setting `Model Selection` from None to Orchestrator (Carbon).\n</USER_SETTINGS_CHANGE>",
+                    },
+                    {
+                        "step_index": 1,
+                        "type": "PLANNER_RESPONSE",
+                        "created_at": "2026-11-16T10:00:01Z",
+                        "model": "gemini-pro-orchestrator",
+                        "input_tokens": 1000,
+                        "cache_read_tokens": 0,
+                        "output_tokens": 100,
+                        "content": "",
+                        "tool_calls": [{"name": "exit_plan_mode", "args": {"plan": '"Go"'}}],
+                    },
+                    {
+                        "step_index": 2,
+                        "type": "SYSTEM_MESSAGE",
+                        "created_at": "2026-11-16T10:00:05Z",
+                        "content": "<SYSTEM_MESSAGE>\nPlan mode is off: this turn runs on the execution model.\n</SYSTEM_MESSAGE>",
+                    },
+                    {
+                        "step_index": 3,
+                        "type": "PLANNER_RESPONSE",
+                        "created_at": "2026-11-16T10:00:06Z",
+                        "model": "gemini-flash-worker-agy",
+                        "input_tokens": 1200,
+                        "cache_read_tokens": 0,
+                        "output_tokens": 150,
+                        "content": "Done.",
+                        "tool_calls": [],
+                    },
+                ],
+            )
+
+            # 2. New conversation without explicit Orchestrator (<Base>) keeps opaque slugs unpriced
+            write_jsonl(
+                brain / cid_new / ".system_generated" / "logs" / "transcript_full.jsonl",
+                [
+                    {
+                        "step_index": 0,
+                        "type": "USER_INPUT",
+                        "created_at": "2026-12-10T10:00:00Z",
+                        "content": "<USER_REQUEST>\nDefault entry point\n</USER_REQUEST>",
+                    },
+                    {
+                        "step_index": 1,
+                        "type": "PLANNER_RESPONSE",
+                        "created_at": "2026-12-10T10:00:01Z",
+                        "model": "gemini-pro-orchestrator",
+                        "input_tokens": 1000,
+                        "cache_read_tokens": 0,
+                        "output_tokens": 100,
+                        "content": "Planned.",
+                        "tool_calls": [],
+                    },
+                    {
+                        "step_index": 2,
+                        "type": "PLANNER_RESPONSE",
+                        "created_at": "2026-12-10T10:00:05Z",
+                        "model": "gemini-flash-worker-agy",
+                        "input_tokens": 1200,
+                        "cache_read_tokens": 0,
+                        "output_tokens": 150,
+                        "content": "Executed.",
+                        "tool_calls": [],
+                    },
+                ],
+            )
+
+            # 3. /btw thread with gemini-pro-orchestrator-neon resolves to Subagent · Gemini 4 Neon
+            write_jsonl(
+                brain / cid_new / ".system_generated" / "logs" / "transcript_full.jsonl",
+                [
+                    {
+                        "step_index": 0,
+                        "type": "USER_INPUT",
+                        "created_at": "2026-12-10T10:00:00Z",
+                        "content": "<USER_REQUEST>\nDefault entry point\n</USER_REQUEST>",
+                    },
+                    {
+                        "step_index": 1,
+                        "type": "PLANNER_RESPONSE",
+                        "created_at": "2026-12-10T10:00:01Z",
+                        "model": "gemini-pro-orchestrator",
+                        "input_tokens": 1000,
+                        "cache_read_tokens": 0,
+                        "output_tokens": 100,
+                        "content": "Planned.",
+                        "tool_calls": [],
+                    },
+                    {
+                        "step_index": 2,
+                        "type": "PLANNER_RESPONSE",
+                        "created_at": "2026-12-10T10:00:05Z",
+                        "model": "gemini-flash-worker-agy",
+                        "input_tokens": 1200,
+                        "cache_read_tokens": 0,
+                        "output_tokens": 150,
+                        "content": "Executed.",
+                        "tool_calls": [],
+                    },
+                ],
+            )
+            cid_parent_neon = "aaaaaaaa-9999-9999-9999-999999999999"
+            write_jsonl(
+                brain / cid_parent_neon / ".system_generated" / "logs" / "transcript_full.jsonl",
+                [
+                    {
+                        "step_index": 0,
+                        "type": "USER_INPUT",
+                        "created_at": "2026-12-10T11:00:00Z",
+                        "content": "<USER_REQUEST>\nParent\n</USER_REQUEST>",
+                    },
+                    {
+                        "step_index": 1,
+                        "type": "PLANNER_RESPONSE",
+                        "created_at": "2026-12-10T11:00:01Z",
+                        "model": "gemini-4-neon-high",
+                        "input_tokens": 1000,
+                        "cache_read_tokens": 0,
+                        "output_tokens": 100,
+                        "content": "",
+                        "tool_calls": [{"name": "invoke_subagent", "args": {"Role": '"Btw"'}}],
+                    },
+                    {
+                        "step_index": 2,
+                        "type": "GENERIC",
+                        "created_at": "2026-12-10T11:00:02Z",
+                        "content": f"Created At: 2026-12-10T11:00:02Z\nCompleted At: 2026-12-10T11:00:03Z\nSpawned {cid_btw}",
+                    },
+                ],
+            )
+            write_jsonl(
+                brain / cid_btw / ".system_generated" / "logs" / "transcript_full.jsonl",
+                [
+                    {
+                        "step_index": 0,
+                        "type": "USER_INPUT",
+                        "created_at": "2026-12-10T11:00:02Z",
+                        "content": "Side question",
+                    },
+                    {
+                        "step_index": 1,
+                        "type": "PLANNER_RESPONSE",
+                        "created_at": "2026-12-10T11:00:02Z",
+                        "model": "gemini-pro-orchestrator-neon",
+                        "input_tokens": 500,
+                        "cache_read_tokens": 0,
+                        "output_tokens": 80,
+                        "content": "Answer.",
+                        "tool_calls": [],
+                    },
+                ],
+            )
+
+            # 4. Tiered vs untiered Hydrogen preserve distinct raw_model under unified display model + calibrated fallback
+            write_jsonl(
+                brain / cid_tiered / ".system_generated" / "logs" / "transcript_full.jsonl",
+                [
+                    {
+                        "step_index": 0,
+                        "type": "USER_INPUT",
+                        "created_at": "2026-12-10T12:00:00Z",
+                        "content": "Test variants & calibrated thinking",
+                    },
+                    {
+                        "step_index": 1,
+                        "type": "PLANNER_RESPONSE",
+                        "created_at": "2026-12-10T12:00:01Z",
+                        "model": "gemini-4-hydrogen-tiered-high",
+                        "input_tokens": 1000,
+                        "cache_read_tokens": 0,
+                        "output_tokens": 500,
+                        "thinking": "Thoughts",
+                        "content": "c" * 290,  # 290 / 2.9 = 100 visible tokens
+                        "tool_calls": [{"name": "read_file", "args": {"Path": '"a"'}}],  # ~44 chars / 2.2 = 20
+                    },
+                    {
+                        "step_index": 2,
+                        "type": "PLANNER_RESPONSE",
+                        "created_at": "2026-12-10T12:00:02Z",
+                        "model": "gemini-4-hydrogen-high",
+                        "input_tokens": 1600,
+                        "cache_read_tokens": 0,
+                        "output_tokens": 300,
+                        "thinking": "More thoughts",
+                        "content": "c" * 290,  # 290 / 2.9 = 100 visible -> 200 thinking
+                        "tool_calls": [],
+                    },
+                ],
+            )
+
+            eng = MetricsEngine(brain_dir=brain, state_dir=state, as_of_date="2026-12-10")
+            try:
+                m_leg = eng.get_metrics(cid_legacy)
+                self.assertEqual(
+                    [s["model_name"] for s in m_leg["steps"]],
+                    ["Orchestrator (Carbon) · Planner", "Orchestrator (Carbon) · Executor"],
+                )
+                self.assertEqual(
+                    [s["raw_model"] for s in m_leg["steps"]],
+                    ["gemini-pro-orchestrator", "gemini-flash-worker-agy"],
+                )
+                self.assertEqual(m_leg["steps"][0]["pricing_status"], "priced")
+                self.assertEqual(m_leg["steps"][1]["pricing_status"], "priced")
+
+                m_new = eng.get_metrics(cid_new)
+                self.assertEqual(
+                    [s["model_name"] for s in m_new["steps"]],
+                    ["Gemini Pro Orchestrator", "Gemini Flash Worker"],
+                )
+                self.assertEqual(
+                    [s["pricing_status"] for s in m_new["steps"]],
+                    ["unpriced", "unpriced"],
+                )
+
+                m_btw = eng.get_metrics(cid_btw)
+                self.assertEqual(m_btw["steps"][0]["model_name"], "Subagent · Gemini 4 Neon")
+                self.assertEqual(m_btw["steps"][0]["raw_model"], "gemini-pro-orchestrator-neon")
+                self.assertEqual(m_btw["steps"][0]["pricing_status"], "priced")
+
+                m_tier = eng.get_metrics(cid_tiered)
+                self.assertEqual(
+                    [s["model_name"] for s in m_tier["steps"]],
+                    ["Gemini 4 Hydrogen (High)", "Gemini 4 Hydrogen (High)"],
+                )
+                self.assertEqual(
+                    [s["raw_model"] for s in m_tier["steps"]],
+                    ["gemini-4-hydrogen-tiered-high", "gemini-4-hydrogen-high"],
+                )
+                self.assertEqual(len(m_tier["by_model"]), 1)
+                self.assertEqual(m_tier["steps"][1]["est_visible_tokens"], 100)
+                self.assertEqual(m_tier["steps"][1]["est_thinking_tokens"], 200)
+                self.assertFalse(m_tier["steps"][1]["thinking_exact"])
+            finally:
+                eng.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -33,6 +33,7 @@ from .models import (
     normalize_step_model,
 )
 from . import parser as _parser
+from .conv_db import conv_db_stat_sig, resolve_conv_db_path
 from .paths import get_app_data_dir, get_brain_dir, get_projects_dir, get_state_dir
 from .pricing import PricingCatalog
 from .roofline import aggregate_steps, empty_totals
@@ -90,7 +91,7 @@ class MetricsEngine:
         self._db_closed = False
         self._hot_conv_ids: dict[str, float] = {}
         self._last_full_scan_mono: float = 0.0
-        self._dir_mtimes: tuple[int, int] = (0, 0)
+        self._dir_mtimes: tuple[int, int, int] = (0, 0, 0)
         self._state_rev: int = 0
         self._convs_cache: tuple[int, dict[str, Any]] | None = None
         self._metrics_cache: dict[tuple[Any, ...], dict[str, Any]] = {}
@@ -159,10 +160,11 @@ class MetricsEngine:
 
     def _current_file_sig(
         self, conv: ConversationState
-    ) -> tuple[str, int, int, int, str, int, int, int]:
+    ) -> tuple[Any, ...]:
         t_sig = self._stat_sig(self._resolve_transcript_path(conv))
         h_sig = self._stat_sig(self._resolve_hook_path(conv.conversation_id))
-        return (*t_sig, *h_sig)
+        d_sig = conv_db_stat_sig(self._resolve_conv_db_path(conv.conversation_id))
+        return (*t_sig, *h_sig, *d_sig)
 
     def _recover_db_to_memory(self) -> None:
         self._store.reset_to_memory_db()
@@ -203,6 +205,7 @@ class MetricsEngine:
             had_sig = conv.persisted_sig
             conv.hydrated = True
             self._ingest_hooks(conv)
+            self._ingest_conv_db(conv)
             self._ingest_transcript(conv)
             self._recompute_conversation(conv)
             if self._current_file_sig(conv) != had_sig:
@@ -255,6 +258,9 @@ class MetricsEngine:
     def _resolve_hook_path(self, conv_id: str) -> Path | None:
         p = self.state_dir / "conversations" / f"{conv_id}.hooks.jsonl"
         return p if p.is_file() else None
+
+    def _resolve_conv_db_path(self, conv_id: str) -> Path | None:
+        return resolve_conv_db_path(self.app_data_dir, conv_id)
 
     def _read_latest_json(self) -> bool:
         latest_path = self.state_dir / "latest.json"
@@ -379,6 +385,11 @@ class MetricsEngine:
 
     def _ingest_hooks(self, conv: ConversationState) -> bool:
         return _parser.ingest_hooks(conv, self._resolve_hook_path(conv.conversation_id))
+
+    def _ingest_conv_db(self, conv: ConversationState) -> bool:
+        return _parser.ingest_conv_db(
+            conv, self._resolve_conv_db_path(conv.conversation_id)
+        )
 
     def _ingest_transcript(self, conv: ConversationState) -> bool:
         now_ms = int(time.time() * 1000)
@@ -567,6 +578,7 @@ class MetricsEngine:
             cur_dir_mtimes = (
                 self._safe_dir_mtime_ns(self.brain_dir),
                 self._safe_dir_mtime_ns(self.state_dir / "conversations"),
+                self._safe_dir_mtime_ns(self.app_data_dir / "conversations"),
             )
             _ = fast_poll
             sweep_interval = _FULL_SWEEP_INTERVAL_S
@@ -664,9 +676,11 @@ class MetricsEngine:
                     conv.hydrated = True
 
                 hook_changed = self._ingest_hooks(conv)
+                db_changed = self._ingest_conv_db(conv)
                 tr_changed = self._ingest_transcript(conv)
                 if (
                     hook_changed
+                    or db_changed
                     or tr_changed
                     or (latest_changed and cid == latest_cid)
                     or conv.persisted_sig is None
@@ -881,6 +895,9 @@ class MetricsEngine:
             raw_est_delay,
             retry_wait_s,
             retry_count,
+            raw_model,
+            ttfc_s,
+            thinking_exact,
         ) = row
         total_ctx = int(in_tok) + int(cache_tok)
         cache_hit = (
@@ -922,6 +939,9 @@ class MetricsEngine:
             "step_kind": "checkpoint" if is_checkpoint else "planner",
             "retry_wait_s": round(float(retry_wait_s or 0.0), 2),
             "retry_count": int(retry_count or 0),
+            "raw_model": str(raw_model or ""),
+            "ttfc_s": round(float(ttfc_s), 2) if ttfc_s is not None else None,
+            "thinking_exact": bool(thinking_exact),
             "est_delay_s": est_delay_s,
             "conv_id": str(conv_id),
             "conv_title": conv.title if conv is not None else str(conv_id)[:8],
@@ -945,7 +965,7 @@ class MetricsEngine:
             SELECT conv_id, ordinal, step_index, epoch_s,
                    input_tokens, cache_read_tokens, output_tokens, duration_s,
                    duration_source, cold_cache_spike, est_delay_s,
-                   COALESCE(retry_wait_s, 0.0)
+                   COALESCE(retry_wait_s, 0.0), raw_model, ttfc_s
             FROM step_lite
             WHERE model_name = ?
               AND is_checkpoint = 0
@@ -967,7 +987,7 @@ class MetricsEngine:
                 SELECT conv_id, ordinal, step_index, epoch_s,
                        input_tokens, cache_read_tokens, output_tokens, duration_s,
                        duration_source, cold_cache_spike, est_delay_s,
-                       COALESCE(retry_wait_s, 0.0)
+                       COALESCE(retry_wait_s, 0.0), raw_model, ttfc_s
                 FROM step_lite
                 WHERE model_name = ?
                   AND is_checkpoint = 0
@@ -986,7 +1006,7 @@ class MetricsEngine:
                 SELECT conv_id, ordinal, step_index, epoch_s,
                        input_tokens, cache_read_tokens, output_tokens, duration_s,
                        duration_source, cold_cache_spike, est_delay_s,
-                       COALESCE(retry_wait_s, 0.0)
+                       COALESCE(retry_wait_s, 0.0), raw_model, ttfc_s
                 FROM step_lite
                 WHERE model_name = ?
                   AND is_checkpoint = 0
@@ -1039,6 +1059,8 @@ class MetricsEngine:
                 s_cold,
                 s_delay,
                 s_retry,
+                s_raw_m,
+                s_ttfc,
             ) = sr
             c_obj = self._conversations.get(str(s_cid))
             s_dur_f = float(s_dur)
@@ -1053,11 +1075,13 @@ class MetricsEngine:
                     "ordinal": int(s_ord),
                     "step_index": int(s_idx),
                     "model_name": m_name,
+                    "raw_model": str(s_raw_m or ""),
                     "input_tokens": int(s_in),
                     "cache_read_tokens": int(s_cac),
                     "output_tokens": s_out_i,
                     "duration_s": s_dur_f,
                     "duration_source": s_src,
+                    "ttfc_s": round(float(s_ttfc), 2) if s_ttfc is not None else None,
                     "effective_tps": round(s_out_i / s_dur_f, 1),
                     "cold_cache_spike": bool(s_cold),
                     "step_kind": "planner",
@@ -1316,6 +1340,9 @@ class MetricsEngine:
         total_est_delay_sum = 0.0
         total_cold_delay_steps = 0
         total_cold_delay_sum = 0.0
+        total_ttfc_steps = 0
+        total_ttfc_sum = 0.0
+        total_exact_think = 0
 
         for row in agg_rows:
             m_name = str(row[0])
@@ -1341,6 +1368,9 @@ class MetricsEngine:
             m_failed_turns = int(row[21] or 0)
             m_cold_delay_count = int(row[22] or 0)
             m_cold_delay_sum = float(row[23] or 0.0)
+            m_ttfc_steps = int(row[24] or 0)
+            m_ttfc_sum = float(row[25] or 0.0)
+            m_exact_think = int(row[26] or 0)
             m_warm_delay_count = max(0, m_est_delay_count - m_cold_delay_count)
             m_warm_delay_sum = max(0.0, m_delay_sum - m_cold_delay_sum)
 
@@ -1367,6 +1397,9 @@ class MetricsEngine:
             total_cold_delay_steps += m_cold_delay_count
             if m_cold_delay_count > 0:
                 total_cold_delay_sum += m_cold_delay_sum
+            total_ttfc_steps += m_ttfc_steps
+            total_ttfc_sum += m_ttfc_sum
+            total_exact_think += m_exact_think
 
             m_gross_in = m_in + m_cache
             m_hit_pct = (
@@ -1420,7 +1453,8 @@ class MetricsEngine:
                        is_checkpoint, input_tokens, cache_read_tokens, output_tokens,
                        est_thinking_tokens, est_visible_tokens, duration_s,
                        duration_source, tool_exec_s, cold_cache_spike, compacted,
-                       est_delay_s, retry_wait_s, retry_count
+                       est_delay_s, retry_wait_s, retry_count,
+                       raw_model, ttfc_s, thinking_exact
                 FROM step_lite
                 WHERE model_name = ? {win_sql} {scope_sql}
                 ORDER BY epoch_s DESC, conv_id DESC, ordinal DESC
@@ -1457,6 +1491,13 @@ class MetricsEngine:
                     "output_tokens": m_out,
                     "est_thinking_tokens": m_think,
                     "est_visible_tokens": m_vis,
+                    "exact_thinking_steps_count": m_exact_think,
+                    "ttfc_steps_count": m_ttfc_steps,
+                    "avg_ttfc_s": (
+                        round(m_ttfc_sum / m_ttfc_steps, 2)
+                        if m_ttfc_steps > 0
+                        else None
+                    ),
                     "total_tokens": m_gross_in + m_out,
                     "inference_time_s": m_inf_round,
                     "model_time_s": m_time_round,
@@ -1519,6 +1560,13 @@ class MetricsEngine:
                 "output_tokens": total_out,
                 "est_thinking_tokens": total_think,
                 "est_visible_tokens": total_vis,
+                "exact_thinking_steps_count": total_exact_think,
+                "ttfc_steps_count": total_ttfc_steps,
+                "avg_ttfc_s": (
+                    round(total_ttfc_sum / total_ttfc_steps, 2)
+                    if total_ttfc_steps > 0
+                    else None
+                ),
                 "total_tokens": gross_in + total_out,
                 "inference_time_s": inf_time_round,
                 "model_time_s": model_time_round,
@@ -1574,7 +1622,8 @@ class MetricsEngine:
                    is_checkpoint, input_tokens, cache_read_tokens, output_tokens,
                    est_thinking_tokens, est_visible_tokens, duration_s,
                    duration_source, tool_exec_s, cold_cache_spike, compacted,
-                   est_delay_s, retry_wait_s, retry_count
+                   est_delay_s, retry_wait_s, retry_count,
+                   raw_model, ttfc_s, thinking_exact
             FROM step_lite
             {where_win}
             ORDER BY epoch_s DESC, conv_id DESC, ordinal DESC
@@ -1913,6 +1962,9 @@ class MetricsEngine:
         sum_cold_time = 0.0
         sum_timed_out = 0
         sum_tool_time = 0.0
+        sum_ttfc_steps = 0
+        sum_ttfc_sum = 0.0
+        sum_exact_think = 0
 
         own_by_model: list[dict[str, Any]] = []
         sub_only_by_model: list[dict[str, Any]] = []
@@ -1946,6 +1998,9 @@ class MetricsEngine:
                 m_failed_turns = int(row[21] or 0)
                 m_cold_delay_count = int(row[22] or 0)
                 m_cold_delay_sum = float(row[23] or 0.0)
+                m_ttfc_steps = int(row[24] or 0)
+                m_ttfc_sum = float(row[25] or 0.0)
+                m_exact_think = int(row[26] or 0)
                 m_warm_delay_count = max(0, m_est_delay_count - m_cold_delay_count)
                 m_warm_delay_sum = max(0.0, m_delay_sum - m_cold_delay_sum)
                 m_cold_excl = 0 if pre_avail else m_cold_excl_raw
@@ -1974,6 +2029,13 @@ class MetricsEngine:
                     "output_tokens": m_out,
                     "est_thinking_tokens": m_think,
                     "est_visible_tokens": m_vis,
+                    "exact_thinking_steps_count": m_exact_think,
+                    "ttfc_steps_count": m_ttfc_steps,
+                    "avg_ttfc_s": (
+                        round(m_ttfc_sum / m_ttfc_steps, 2)
+                        if m_ttfc_steps > 0
+                        else None
+                    ),
                     "total_tokens": m_gross_in + m_out,
                     "inference_time_s": m_inf_round,
                     "model_time_s": m_time_round,
@@ -2028,7 +2090,8 @@ class MetricsEngine:
                            is_checkpoint, input_tokens, cache_read_tokens, output_tokens,
                            est_thinking_tokens, est_visible_tokens, duration_s,
                            duration_source, tool_exec_s, cold_cache_spike, compacted,
-                           est_delay_s, retry_wait_s, retry_count
+                           est_delay_s, retry_wait_s, retry_count,
+                           raw_model, ttfc_s, thinking_exact
                     FROM step_lite
                     WHERE model_name = ? {scope_sql}
                     ORDER BY epoch_s DESC, conv_id DESC, ordinal DESC
@@ -2087,6 +2150,9 @@ class MetricsEngine:
                 sum_cold_time += m_cold_time_s
                 sum_timed_out += m_timed_out
                 sum_tool_time += m_tool_s
+                sum_ttfc_steps += m_ttfc_steps
+                sum_ttfc_sum += m_ttfc_sum
+                sum_exact_think += m_exact_think
 
                 bm_entry: dict[str, Any] = {
                     "model_name": m_name,
@@ -2261,6 +2327,15 @@ class MetricsEngine:
                 )
                 sum_timed_out += int(m_agg["timed_output_tokens"])
                 sum_tool_time += sum(float(s.tool_exec_s) for s in m_steps)
+                sum_exact_think += int(m_agg["exact_thinking_steps_count"])
+                sum_ttfc_steps += int(m_agg["ttfc_steps_count"])
+                sum_ttfc_sum += sum(
+                    float(s.ttfc_s)
+                    for s in m_steps
+                    if s.step_kind != "checkpoint"
+                    and s.ttfc_s is not None
+                    and s.ttfc_s >= 0.0
+                )
 
                 bm_entry = {
                     "model_name": m_name,
@@ -2320,6 +2395,13 @@ class MetricsEngine:
                 "output_tokens": sum_out,
                 "est_thinking_tokens": sum_think,
                 "est_visible_tokens": sum_vis,
+                "exact_thinking_steps_count": sum_exact_think,
+                "ttfc_steps_count": sum_ttfc_steps,
+                "avg_ttfc_s": (
+                    round(sum_ttfc_sum / sum_ttfc_steps, 2)
+                    if sum_ttfc_steps > 0
+                    else None
+                ),
                 "total_tokens": tot_gross_in + sum_out,
                 "inference_time_s": tot_inf_round,
                 "model_time_s": round(tot_inf_round + tot_wasted_round, 2),

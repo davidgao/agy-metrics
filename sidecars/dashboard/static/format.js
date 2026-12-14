@@ -117,6 +117,7 @@ export function getModelColorMap(byModel) {
 }
 
 export function srcLabel(src) {
+  if (src === 'db_ms') return 'db ms';
   if (src === 'hook_ms') return 'hook ms';
   if (src === 'watcher_ms') return 'live';
   if (src === 'transcript_s') return 'log 1s';

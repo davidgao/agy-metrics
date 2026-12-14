@@ -9,6 +9,7 @@ from pathlib import Path
 import time
 from typing import Any
 
+from .conv_db import DbGenRecord, conv_db_stat_sig, read_conv_gen_metadata
 from .metadata import uri_or_path_to_norm_path
 from .models import (
     ConversationState,
@@ -19,17 +20,24 @@ from .models import (
     _HookWindow,
     _LIVE_GENERATING_STALE_MS,
     _MODEL_CHANGE_RE,
+    _MODEL_PAREN_ORCH_RE,
+    _ORCH_SLUG_SUFFIX_RE,
     _RawErrorEvent,
     _RawFailedTurn,
     _RawGenericStep,
     _RawPlannerStep,
     _SUMMARY_TAG_RE,
     _SYSTEM_MESSAGE_OPEN_RE,
+    _TEXT_CHARS_PER_TOKEN,
+    _TOOL_CALL_CHARS_PER_TOKEN,
     _USER_REQUEST_RE,
     _USER_SETTINGS_CHANGE_RE,
     _UUID_RE,
     _extract_base_model_from_orchestrator,
     _extract_user_title_and_text,
+    _has_explicit_orchestrator_base,
+    _is_opaque_routing_slug,
+    _is_opaque_worker_slug,
     _is_orchestrator_name,
     _is_unattributed_model,
     _parse_iso_epoch,
@@ -55,6 +63,11 @@ def _clean_unprefixed_model(raw: str) -> str:
         if not role:
             break
         clean = stripped
+    m_mpo = _MODEL_PAREN_ORCH_RE.match(clean)
+    if m_mpo:
+        inner = humanize_model_name(m_mpo.group(1).strip())
+        if inner:
+            return inner
     return clean
 
 
@@ -104,7 +117,39 @@ def resolve_step_attribution(
 ) -> tuple[str, str]:
     """Resolve `(model_name, counterfactual_model)` for the current step."""
     raw_step_m = (step_raw_model or "").strip()
-    if raw_step_m and not _is_unattributed_model(raw_step_m):
+    preserve_legacy_orch = bool(
+        raw_step_m
+        and _is_opaque_routing_slug(raw_step_m)
+        and not conv.is_subagent
+        and conv.orchestrator_active
+        and _has_explicit_orchestrator_base(conv.transcript_model)
+    )
+    if raw_step_m and not _is_unattributed_model(raw_step_m) and not preserve_legacy_orch:
+        if _ORCH_SLUG_SUFFIX_RE.match(raw_step_m):
+            if conv.is_subagent:
+                return normalize_step_model(raw_step_m, is_subagent=True), ""
+            if conv.orchestrator_active:
+                phase = conv.orchestrator_phase or "Planner"
+                base = _extract_base_model_from_orchestrator(raw_step_m, "Planner")
+                clean_base = humanize_model_name(base) if base else ""
+                if (
+                    conv.transcript_model
+                    and _is_orchestrator_name(conv.transcript_model)
+                    and humanize_model_name(raw_step_m) == conv.transcript_model
+                ):
+                    return f"{conv.transcript_model} · {phase}", ""
+                if phase == "Executor":
+                    cf = conv.orchestrator_planner_model or clean_base
+                    return (
+                        f"Executor · {clean_base}"
+                        if clean_base
+                        else "Orchestrator · Executor"
+                    ), cf
+                return (
+                    f"Planner · {clean_base}" if clean_base else "Orchestrator · Planner"
+                ), ""
+            return humanize_model_name(raw_step_m), ""
+
         clean = _clean_unprefixed_model(raw_step_m)
         if conv.is_subagent:
             return normalize_step_model(clean, is_subagent=True), ""
@@ -113,13 +158,18 @@ def resolve_step_attribution(
             if phase == "Executor":
                 cf = conv.orchestrator_planner_model
                 if not cf and conv.transcript_model:
-                    if _is_orchestrator_name(conv.transcript_model):
+                    if _is_orchestrator_name(conv.transcript_model) and _has_explicit_orchestrator_base(
+                        conv.transcript_model
+                    ):
                         cf = humanize_model_name(
                             _extract_base_model_from_orchestrator(
                                 conv.transcript_model, "Planner"
                             )
                         )
-                    elif not _is_unattributed_model(conv.transcript_model):
+                    elif (
+                        not _is_unattributed_model(conv.transcript_model)
+                        and not _is_opaque_routing_slug(conv.transcript_model)
+                    ):
                         cf = _clean_unprefixed_model(conv.transcript_model)
                 return f"Executor · {clean}", cf
             return f"Planner · {clean}", ""
@@ -200,6 +250,7 @@ def promote_to_orchestrator(
                 inner
                 and not _is_unattributed_model(inner)
                 and not _is_orchestrator_name(inner)
+                and not _is_opaque_routing_slug(inner)
             ):
                 eff_planner = inner
                 break
@@ -378,14 +429,36 @@ def ingest_hooks(conv: ConversationState, hook_path: Path | None) -> bool:
     return parsed_any
 
 
+def ingest_conv_db(conv: ConversationState, db_path: Path | None) -> bool:
+    """Stat-cached, fail-open ingestion of `conversations/<id>.db` gen_metadata."""
+    if db_path is None:
+        if conv.db_path is not None or conv.db_sig is not None or conv.db_gen_records:
+            conv.db_path = None
+            conv.reset_db_state()
+            return True
+        return False
+
+    sig = conv_db_stat_sig(db_path)
+    if conv.db_path == db_path and conv.db_sig == sig:
+        return False
+
+    records = read_conv_gen_metadata(db_path)
+    conv.db_path = db_path
+    conv.db_sig = sig
+    conv.db_gen_records = records
+    return True
+
+
 def _estimate_thinking_and_visible(
     output_tokens: int,
     thinking_text: str,
-    vis_chars: int,
+    content_chars: int,
+    tool_call_chars: int,
     truncated_fields: set[str],
     is_checkpoint: bool = False,
 ) -> tuple[int, int]:
     """Estimate thinking vs. visible output tokens while guarding truncated compact logs."""
+    vis_chars = content_chars + tool_call_chars
     if not thinking_text:
         if is_checkpoint:
             vis_est = round(vis_chars / _CHARS_PER_TOKEN)
@@ -405,7 +478,13 @@ def _estimate_thinking_and_visible(
     think_truncated = "thinking" in truncated_fields
 
     if not vis_truncated:
-        est_visible = min(output_tokens, round(vis_chars / _CHARS_PER_TOKEN))
+        est_visible = min(
+            output_tokens,
+            round(
+                content_chars / _TEXT_CHARS_PER_TOKEN
+                + tool_call_chars / _TOOL_CALL_CHARS_PER_TOKEN
+            ),
+        )
         return max(0, output_tokens - est_visible), est_visible
 
     if not think_truncated:
@@ -538,6 +617,7 @@ def process_transcript_step(
                 output_tokens,
                 thinking_text,
                 gen_chars,
+                0,
                 truncated_fields,
                 is_checkpoint=True,
             )
@@ -575,6 +655,7 @@ def process_transcript_step(
                     model_switched=model_switched,
                     compaction_event=True,
                     counterfactual_model=cf_model,
+                    raw_model=step_raw_model,
                 )
             )
             conv.pending_compaction_event = False
@@ -621,7 +702,8 @@ def process_transcript_step(
             est_thinking_tokens, est_visible_tokens = _estimate_thinking_and_visible(
                 output_tokens,
                 thinking_text,
-                len(content) + tool_call_chars,
+                len(content),
+                tool_call_chars,
                 truncated_fields,
                 is_checkpoint=False,
             )
@@ -656,6 +738,7 @@ def process_transcript_step(
                     compaction_event=False,
                     step_status="CANCELED",
                     counterfactual_model=cf_model,
+                    raw_model=step_raw_model,
                 )
             )
             return
@@ -685,7 +768,8 @@ def process_transcript_step(
             est_thinking_tokens, est_visible_tokens = _estimate_thinking_and_visible(
                 output_tokens,
                 thinking_text,
-                len(content) + tool_call_chars,
+                len(content),
+                tool_call_chars,
                 truncated_fields,
                 is_checkpoint=False,
             )
@@ -722,6 +806,7 @@ def process_transcript_step(
                     error_steps_before=err_before,
                     step_status="ERROR",
                     counterfactual_model=cf_model,
+                    raw_model=step_raw_model,
                 )
             )
             return
@@ -785,7 +870,8 @@ def process_transcript_step(
         est_thinking_tokens, est_visible_tokens = _estimate_thinking_and_visible(
             output_tokens,
             thinking_text,
-            len(content) + tool_call_chars,
+            len(content),
+            tool_call_chars,
             truncated_fields,
             is_checkpoint=False,
         )
@@ -821,11 +907,19 @@ def process_transcript_step(
             pending_for_step.append((t_name, role, req_model))
 
         if "exit_plan_mode" in tool_names:
-            hint = (
-                _clean_unprefixed_model(step_raw_model)
-                if (step_raw_model and not _is_unattributed_model(step_raw_model))
-                else ""
-            )
+            hint = ""
+            if (
+                step_raw_model
+                and not _is_unattributed_model(step_raw_model)
+                and not _is_opaque_routing_slug(step_raw_model)
+            ):
+                if _is_orchestrator_name(step_raw_model):
+                    base_hint = _extract_base_model_from_orchestrator(
+                        step_raw_model, "Planner"
+                    )
+                    hint = humanize_model_name(base_hint) if base_hint else ""
+                else:
+                    hint = _clean_unprefixed_model(step_raw_model)
             promote_to_orchestrator(
                 conv, "Planner", planner_model_hint=hint, backfill_role="Planner"
             )
@@ -838,20 +932,38 @@ def process_transcript_step(
             and not conv.is_subagent
             and step_raw_model
             and not _is_unattributed_model(step_raw_model)
+            and not _is_opaque_routing_slug(step_raw_model)
         ):
-            obs_model = _clean_unprefixed_model(step_raw_model)
-            if (conv.orchestrator_phase or "Planner") == "Planner":
-                conv.orchestrator_planner_model = obs_model
+            if _is_orchestrator_name(step_raw_model):
+                base_obs = _extract_base_model_from_orchestrator(
+                    step_raw_model, conv.orchestrator_phase or "Planner"
+                )
+                obs_model = humanize_model_name(base_obs) if base_obs else ""
             else:
-                conv.orchestrator_executor_model = obs_model
+                obs_model = _clean_unprefixed_model(step_raw_model)
+            if obs_model and not _is_opaque_routing_slug(obs_model):
+                if (conv.orchestrator_phase or "Planner") == "Planner":
+                    conv.orchestrator_planner_model = obs_model
+                else:
+                    conv.orchestrator_executor_model = obs_model
 
         conv.pending_tools.clear()
         for t_name, role, req_model in pending_for_step:
             sub_model = ""
             if t_name in _CHILD_SPAWN_TOOLS:
+                preserve_legacy_sub_orch = bool(
+                    step_raw_model
+                    and _is_opaque_routing_slug(step_raw_model)
+                    and conv.orchestrator_active
+                    and _has_explicit_orchestrator_base(conv.transcript_model)
+                )
                 if req_model and req_model.lower() != "inherit":
                     sub_model = normalize_step_model(req_model, is_subagent=True)
-                elif step_raw_model and not _is_unattributed_model(step_raw_model):
+                elif (
+                    step_raw_model
+                    and not _is_unattributed_model(step_raw_model)
+                    and not preserve_legacy_sub_orch
+                ):
                     sub_model = normalize_step_model(step_raw_model, is_subagent=True)
                 elif conv.orchestrator_active:
                     if (
@@ -901,6 +1013,7 @@ def process_transcript_step(
             error_steps_before=err_before,
             step_status="DONE",
             counterfactual_model=cf_model,
+            raw_model=step_raw_model,
         )
         conv.raw_steps.append(raw_step)
         conv.last_planner_step = raw_step
@@ -1181,6 +1294,30 @@ def _match_window_for_step(
     return None, False
 
 
+def _match_db_gen_record(
+    records: list[DbGenRecord],
+    start_idx: int,
+    raw: _RawPlannerStep,
+) -> tuple[int, DbGenRecord] | None:
+    """Match a DONE planner step to the next unused `DbGenRecord` via token/step invariants."""
+    if not records or raw.step_kind != "planner" or raw.step_status != "DONE":
+        return None
+    for idx in range(start_idx, len(records)):
+        rec = records[idx]
+        if rec.last_step_index is not None:
+            if rec.last_step_index > raw.step_index:
+                break
+            if not (0 <= (raw.step_index - rec.last_step_index) <= 4):
+                continue
+        if (
+            rec.input_tokens == raw.input_tokens
+            and rec.cache_read_tokens == raw.cache_read_tokens
+            and rec.output_tokens == raw.output_tokens
+        ):
+            return idx, rec
+    return None
+
+
 def recompute_conversation(
     conv: ConversationState,
     latest_record: dict[str, Any] | None,
@@ -1219,6 +1356,7 @@ def recompute_conversation(
                     break
 
     win_idx = 0
+    db_cursor = 0
     matched_window_indices: set[int] = set()
     ckpt_window_indices: set[int] = set()
     terminal_window_indices: set[int] = set()
@@ -1572,6 +1710,51 @@ def recompute_conversation(
             if duration_s is not None and duration_s > 0.0:
                 effective_tps = round(raw.output_tokens / duration_s, 1)
 
+        db_rec: DbGenRecord | None = None
+        if conv.db_gen_records:
+            matched_db = _match_db_gen_record(conv.db_gen_records, db_cursor, raw)
+            if matched_db is not None:
+                db_idx, db_rec = matched_db
+                db_cursor = db_idx + 1
+
+        thinking_tok = raw.est_thinking_tokens
+        visible_tok = raw.est_visible_tokens
+        thinking_exact = False
+        ttfc_s: float | None = None
+
+        if db_rec is not None:
+            if (
+                db_rec.thinking_tokens is not None
+                and db_rec.visible_tokens is not None
+                and db_rec.thinking_tokens >= 0
+                and db_rec.visible_tokens >= 0
+                and (db_rec.thinking_tokens + db_rec.visible_tokens == raw.output_tokens)
+            ):
+                thinking_tok = db_rec.thinking_tokens
+                visible_tok = db_rec.visible_tokens
+                thinking_exact = True
+
+            if (
+                db_rec.ttfc_s is not None
+                and db_rec.stream_s is not None
+                and 0.0 <= db_rec.ttfc_s <= 3600.0
+                and 0.0 <= db_rec.stream_s <= 3600.0
+                and (db_rec.ttfc_s + db_rec.stream_s) >= 0.01
+            ):
+                db_total_s = round(max(0.05, db_rec.ttfc_s + db_rec.stream_s), 2)
+                if db_rec.attempt_count > 1:
+                    retry_count = max(retry_count, db_rec.attempt_count - 1)
+                    if retry_wait_s == 0.0:
+                        duration_s = db_total_s
+                        duration_source = "db_ms"
+                else:
+                    duration_s = db_total_s
+                    duration_source = "db_ms"
+                    ttfc_s = round(db_rec.ttfc_s, 2)
+
+                if duration_s is not None and duration_s > 0.0:
+                    effective_tps = round(raw.output_tokens / duration_s, 1)
+
         step_model = raw.model_name
         if _is_unattributed_model(step_model):
             if matched_win is not None and matched_win.model_name not in ("", "auto"):
@@ -1580,6 +1763,36 @@ def recompute_conversation(
                 step_model = conv.fallback_model_hint
 
         step_model = normalize_step_model(step_model, is_subagent=conv.is_subagent)
+        step_raw_model = raw.raw_model or (db_rec.backend_model if db_rec is not None else "")
+
+        if db_rec is not None:
+            should_enrich_model = _is_unattributed_model(step_model) or (
+                bool(raw.raw_model)
+                and _is_opaque_worker_slug(raw.raw_model)
+                and _is_opaque_worker_slug(step_model)
+            )
+            if should_enrich_model:
+                db_hint = db_rec.display_model or db_rec.backend_model
+                if (
+                    db_hint
+                    and not _is_unattributed_model(db_hint)
+                    and not _is_opaque_routing_slug(db_hint)
+                ):
+                    if conv.is_subagent:
+                        step_model = normalize_step_model(db_hint, is_subagent=True)
+                    elif step_model.startswith("Executor · ") or _MODEL_PAREN_ORCH_RE.match(
+                        db_hint
+                    ):
+                        cleaned_db = _clean_unprefixed_model(db_hint)
+                        if conv.orchestrator_active or step_model.startswith("Executor · "):
+                            step_model = f"Executor · {cleaned_db}"
+                        else:
+                            step_model = db_hint
+                    elif step_model.startswith("Planner · "):
+                        step_model = f"Planner · {_clean_unprefixed_model(db_hint)}"
+                    else:
+                        step_model = normalize_step_model(db_hint, is_subagent=False)
+
         step_switched = bool(steps_out and steps_out[-1].model_name != step_model)
 
         steps_out.append(
@@ -1593,8 +1806,8 @@ def recompute_conversation(
                 total_context=raw.total_context,
                 cache_hit_pct=raw.cache_hit_pct,
                 output_tokens=raw.output_tokens,
-                est_thinking_tokens=raw.est_thinking_tokens,
-                est_visible_tokens=raw.est_visible_tokens,
+                est_thinking_tokens=thinking_tok,
+                est_visible_tokens=visible_tok,
                 duration_s=duration_s,
                 duration_source=duration_source,
                 effective_tps=effective_tps,
@@ -1608,6 +1821,9 @@ def recompute_conversation(
                 retry_wait_s=retry_wait_s,
                 retry_count=retry_count,
                 counterfactual_model=raw.counterfactual_model,
+                raw_model=step_raw_model,
+                ttfc_s=ttfc_s,
+                thinking_exact=thinking_exact,
             )
         )
 
@@ -1653,9 +1869,18 @@ def recompute_conversation(
             raw_current, is_subagent=True
         )
     elif conv.orchestrator_active or conv.transcript_model or conv.last_step_raw_model:
-        conv.current_model_name = resolve_step_attribution(
+        resolved_cur = resolve_step_attribution(
             conv, conv.last_step_raw_model
         )[0]
+        if (
+            steps_out
+            and steps_out[-1].step_kind != "checkpoint"
+            and not _is_unattributed_model(steps_out[-1].model_name)
+            and _is_opaque_worker_slug(resolved_cur)
+            and not _is_opaque_worker_slug(steps_out[-1].model_name)
+        ):
+            resolved_cur = steps_out[-1].model_name
+        conv.current_model_name = resolved_cur
     else:
         raw_current = (
             (

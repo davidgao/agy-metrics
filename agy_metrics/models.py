@@ -22,9 +22,11 @@ _WINDOW_SECONDS = {
     "30d": 30.0 * 86400.0,
 }
 _MAX_HYDRATED_CONVS = 16
-_ROLLUP_SCHEMA_VERSION = 10
+_ROLLUP_SCHEMA_VERSION = 11
 
 _CHARS_PER_TOKEN = 3.8
+_TEXT_CHARS_PER_TOKEN = 2.9
+_TOOL_CALL_CHARS_PER_TOKEN = 2.2
 _FIT_MIN_WARM_STEPS = 4
 _FIT_MIN_TOKEN_SPREAD = 200
 _FIT_MIN_PAIR_DX = 50
@@ -75,11 +77,26 @@ _UUID_RE = re.compile(
 )
 _SAFE_CONV_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 _ORCH_PAREN_RE = re.compile(r"\(([^)]+)\)")
+_ORCH_SLUG_SUFFIX_RE = re.compile(r"^gemini-pro-orchestrator-(.+)$", re.IGNORECASE)
+_MODEL_PAREN_ORCH_RE = re.compile(r"^(.+?)\s*\(\s*orchestrator\s*\)$", re.IGNORECASE)
 _SUBAGENT_PREFIX_RE = re.compile(r"^subagent\s*·\s*(.+)$", re.IGNORECASE)
 _PLANNER_PREFIX_RE = re.compile(r"^planner\s*·\s*(.+)$", re.IGNORECASE)
 _EXECUTOR_PREFIX_RE = re.compile(r"^executor\s*·\s*(.+)$", re.IGNORECASE)
 _DATE_STAMP_TOKEN_RE = re.compile(r"^20\d{6}$")
 _PARAM_SIZE_TOKEN_RE = re.compile(r"^\d+(?:\.\d+)?[bBmMkK]$")
+
+_OPAQUE_PLANNER_SLUGS = frozenset(
+    {"gemini-pro-orchestrator", "gemini pro orchestrator"}
+)
+_OPAQUE_WORKER_SLUGS = frozenset(
+    {"gemini-flash-worker-agy", "gemini flash worker"}
+)
+_SHORT_ELEMENT_ALIASES = {
+    "carbon": "Carbon",
+    "argon": "Argon",
+    "neon": "Neon",
+    "hydrogen": "Hydrogen",
+}
 
 _SHORT_MODEL_ALIASES = {
     "flash_lite": "Gemini Flash-Lite",
@@ -205,15 +222,58 @@ def _strip_role_prefix(name: str) -> tuple[str, str]:
     return "", s
 
 
+def _is_opaque_planner_slug(name: str) -> bool:
+    _, inner = _strip_role_prefix(name)
+    return inner.strip().lower() in _OPAQUE_PLANNER_SLUGS
+
+
+def _is_opaque_worker_slug(name: str) -> bool:
+    _, inner = _strip_role_prefix(name)
+    return inner.strip().lower() in _OPAQUE_WORKER_SLUGS
+
+
+def _is_opaque_routing_slug(name: str) -> bool:
+    return _is_opaque_planner_slug(name) or _is_opaque_worker_slug(name)
+
+
+def _has_explicit_orchestrator_base(name: str) -> bool:
+    _, inner = _strip_role_prefix(name)
+    if _ORCH_SLUG_SUFFIX_RE.match(inner):
+        return True
+    m_hint = _ORCH_PAREN_RE.search(inner)
+    if m_hint:
+        hint = m_hint.group(1).strip()
+        if hint and hint.lower() != "orchestrator":
+            return True
+    return False
+
+
 def _extract_base_model_from_orchestrator(
     transcript_model: str, phase: str
 ) -> str:
     """Resolve the underlying base model name when an Orchestrator turn inherits."""
+    _, s = _strip_role_prefix(transcript_model or "")
     if phase.strip().lower() == "executor":
+        m_mpo = _MODEL_PAREN_ORCH_RE.match(s)
+        if m_mpo:
+            return m_mpo.group(1).strip()
+        if _is_opaque_routing_slug(s):
+            return ""
         return "Hydrogen"
-    m_hint = _ORCH_PAREN_RE.search(transcript_model or "")
+    m_slug = _ORCH_SLUG_SUFFIX_RE.match(s)
+    if m_slug:
+        suf = m_slug.group(1).strip()
+        return _SHORT_ELEMENT_ALIASES.get(suf.lower()) or humanize_model_name(suf)
+    m_mpo = _MODEL_PAREN_ORCH_RE.match(s)
+    if m_mpo:
+        return m_mpo.group(1).strip()
+    m_hint = _ORCH_PAREN_RE.search(s)
     hint = m_hint.group(1).strip() if m_hint else ""
-    return hint or "Carbon"
+    if hint and hint.lower() != "orchestrator":
+        return hint
+    if _is_opaque_routing_slug(s):
+        return ""
+    return "Carbon"
 
 
 def humanize_model_name(raw: str) -> str:
@@ -235,6 +295,18 @@ def humanize_model_name(raw: str) -> str:
             if inner_clean.startswith(label_prefix):
                 return inner_clean
             return f"{label_prefix}{inner_clean}"
+
+    m_orch_slug = _ORCH_SLUG_SUFFIX_RE.match(s)
+    if m_orch_slug:
+        suf = m_orch_slug.group(1).strip()
+        label = _SHORT_ELEMENT_ALIASES.get(suf.lower()) or humanize_model_name(suf)
+        return f"Orchestrator ({label})" if label else "Orchestrator"
+
+    s_lower = s.lower()
+    if s_lower in _OPAQUE_PLANNER_SLUGS:
+        return "Gemini Pro Orchestrator"
+    if s_lower in _OPAQUE_WORKER_SLUGS:
+        return "Gemini Flash Worker"
 
     if _is_orchestrator_name(s):
         return s
@@ -337,10 +409,17 @@ def normalize_step_model(raw: str, *, is_subagent: bool = False) -> str:
             inner = stripped
         if not inner or _is_unattributed_model(inner):
             return inner or "unknown"
-        if _is_orchestrator_name(inner):
+        if _is_opaque_planner_slug(inner):
+            return "Subagent · Gemini Pro Orchestrator"
+        if _is_opaque_worker_slug(inner):
+            return "Subagent · Gemini Flash Worker"
+        m_mpo = _MODEL_PAREN_ORCH_RE.match(inner)
+        if m_mpo:
+            clean = humanize_model_name(m_mpo.group(1).strip())
+        elif _is_orchestrator_name(inner):
             phase = "Executor" if "executor" in inner.lower() else "Planner"
             base = _extract_base_model_from_orchestrator(inner, phase)
-            clean = humanize_model_name(base)
+            clean = humanize_model_name(base) if base else humanize_model_name(inner)
         else:
             clean = humanize_model_name(inner)
         if not clean or _is_unattributed_model(clean):
@@ -406,6 +485,7 @@ class _RawPlannerStep:
     error_steps_before: int = 0
     step_status: str = "DONE"
     counterfactual_model: str = ""
+    raw_model: str = ""
     paired_generics: list[_RawGenericStep] = field(default_factory=list)
 
 
@@ -451,6 +531,9 @@ class StepMetrics:
     retry_wait_s: float = 0.0
     retry_count: int = 0
     counterfactual_model: str = ""
+    raw_model: str = ""
+    ttfc_s: float | None = None
+    thinking_exact: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         payload = asdict(self)
@@ -469,6 +552,9 @@ class ConversationState:
     hook_path: Path | None = None
     hook_inode: int | None = None
     hook_offset: int = 0
+    db_path: Path | None = None
+    db_sig: tuple[int, int, int, int, int] | None = None
+    db_gen_records: list[Any] = field(default_factory=list)
     cold_loaded: bool = False
     last_transcript_check_ms: int = 0
     first_seen_ms: dict[int, int] = field(default_factory=dict)
@@ -508,7 +594,7 @@ class ConversationState:
     updated_at_ms: int = 0
     current_tokens: int = 0
     hydrated: bool = True
-    persisted_sig: tuple[str, int, int, int, str, int, int, int] | None = None
+    persisted_sig: tuple[Any, ...] | None = None
     persisted_steps_fp: tuple[Any, ...] | None = None
     last_hook_ts_ms: int = 0
     summary_steps_count: int = 0
@@ -544,6 +630,9 @@ class ConversationState:
         self.hook_path = None
         self.hook_inode = None
         self.hook_offset = 0
+        self.db_path = None
+        self.db_sig = None
+        self.db_gen_records.clear()
         self.last_hook_ts_ms = 0
         self.cold_loaded = False
         self.last_transcript_check_ms = 0
@@ -622,3 +711,7 @@ class ConversationState:
         self.hook_reported_transcript = ""
         self.hook_reported_model = ""
         self.hook_workspace_paths.clear()
+
+    def reset_db_state(self) -> None:
+        self.db_sig = None
+        self.db_gen_records.clear()

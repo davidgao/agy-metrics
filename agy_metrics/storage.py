@@ -56,7 +56,10 @@ _ROLLUP_AGG_COLS_SQL = """
     COALESCE(SUM(is_retry), 0),
     COALESCE(SUM(is_failed_turn), 0),
     COALESCE(SUM(CASE WHEN is_step = 1 AND cold_cache_spike = 1 AND est_delay_s IS NOT NULL THEN 1 ELSE 0 END), 0),
-    COALESCE(SUM(CASE WHEN is_step = 1 AND cold_cache_spike = 1 AND est_delay_s IS NOT NULL THEN est_delay_s ELSE 0.0 END), 0.0)
+    COALESCE(SUM(CASE WHEN is_step = 1 AND cold_cache_spike = 1 AND est_delay_s IS NOT NULL THEN est_delay_s ELSE 0.0 END), 0.0),
+    COALESCE(SUM(CASE WHEN is_step = 1 AND is_checkpoint = 0 AND ttfc_s IS NOT NULL AND ttfc_s >= 0 THEN 1 ELSE 0 END), 0),
+    COALESCE(SUM(CASE WHEN is_step = 1 AND is_checkpoint = 0 AND ttfc_s IS NOT NULL AND ttfc_s >= 0 THEN ttfc_s ELSE 0.0 END), 0.0),
+    COALESCE(SUM(CASE WHEN is_step = 1 AND thinking_exact = 1 THEN 1 ELSE 0 END), 0)
 """
 
 
@@ -69,7 +72,8 @@ def _events_union_sql(where_clause: str) -> str:
                duration_s, tool_exec_s, cold_cache_spike, est_delay_s, compaction_event,
                retry_wait_s AS wasted_s,
                (CASE WHEN retry_wait_s > 0 OR retry_count > 0 THEN 1 ELSE 0 END) AS is_retry,
-               0 AS is_failed_turn
+               0 AS is_failed_turn,
+               ttfc_s, thinking_exact
         FROM step_lite
         WHERE {where_clause}
         UNION ALL
@@ -80,7 +84,8 @@ def _events_union_sql(where_clause: str) -> str:
                NULL AS duration_s, 0.0 AS tool_exec_s, 0 AS cold_cache_spike, NULL AS est_delay_s, 0 AS compaction_event,
                wasted_s,
                0 AS is_retry,
-               1 AS is_failed_turn
+               1 AS is_failed_turn,
+               NULL AS ttfc_s, 0 AS thinking_exact
         FROM failed_turn_lite
         WHERE {where_clause}
     """
@@ -151,7 +156,12 @@ class MetricsStore:
                 own_vis INT NOT NULL,
                 prompt_title TEXT NOT NULL,
                 hook_workspace_paths_json TEXT NOT NULL,
-                is_subagent INT NOT NULL DEFAULT 0
+                is_subagent INT NOT NULL DEFAULT 0,
+                db_ino INT NOT NULL DEFAULT 0,
+                db_size INT NOT NULL DEFAULT 0,
+                db_mtime_ns INT NOT NULL DEFAULT 0,
+                db_wal_size INT NOT NULL DEFAULT 0,
+                db_wal_mtime_ns INT NOT NULL DEFAULT 0
             ) WITHOUT ROWID;
 
             CREATE TABLE IF NOT EXISTS conv_model_totals (
@@ -181,6 +191,9 @@ class MetricsStore:
                 failed_turns_count INT NOT NULL,
                 cold_delay_steps_count INT NOT NULL,
                 est_cold_delay_s REAL NOT NULL,
+                ttfc_steps_count INT NOT NULL DEFAULT 0,
+                ttfc_sum_s REAL NOT NULL DEFAULT 0.0,
+                exact_thinking_steps_count INT NOT NULL DEFAULT 0,
                 PRIMARY KEY (conv_id, model_name, counterfactual_model)
             ) WITHOUT ROWID;
 
@@ -212,6 +225,9 @@ class MetricsStore:
                 failed_turns_count INT NOT NULL,
                 cold_delay_steps_count INT NOT NULL,
                 est_cold_delay_s REAL NOT NULL,
+                ttfc_steps_count INT NOT NULL DEFAULT 0,
+                ttfc_sum_s REAL NOT NULL DEFAULT 0.0,
+                exact_thinking_steps_count INT NOT NULL DEFAULT 0,
                 PRIMARY KEY (hour_epoch, conv_id, model_name, counterfactual_model)
             ) WITHOUT ROWID;
 
@@ -239,6 +255,9 @@ class MetricsStore:
                 retry_wait_s REAL NOT NULL DEFAULT 0.0,
                 retry_count INT NOT NULL DEFAULT 0,
                 counterfactual_model TEXT NOT NULL DEFAULT '',
+                raw_model TEXT NOT NULL DEFAULT '',
+                ttfc_s REAL,
+                thinking_exact INT NOT NULL DEFAULT 0,
                 est_delay_s REAL,
                 delay_finalized INT NOT NULL DEFAULT 0,
                 PRIMARY KEY (conv_id, ordinal)
@@ -355,7 +374,8 @@ class MetricsStore:
                    updated_at_ms, compacted_count,
                    child_subagents_json, child_subagent_models_json,
                    own_in, own_cache, own_out, own_think, own_vis,
-                   prompt_title, hook_workspace_paths_json, is_subagent
+                   prompt_title, hook_workspace_paths_json, is_subagent,
+                   db_ino, db_size, db_mtime_ns, db_wal_size, db_wal_mtime_ns
             FROM conv_meta
             """
         ).fetchall()
@@ -371,6 +391,11 @@ class MetricsStore:
                 _safe_int(row[6]),
                 _safe_int(row[7]),
                 _safe_int(row[8]),
+                _safe_int(row[27]),
+                _safe_int(row[28]),
+                _safe_int(row[29]),
+                _safe_int(row[30]),
+                _safe_int(row[31]),
             )
             conv.hook_reported_transcript = str(row[9] or "")
             conv.fallback_model_hint = str(row[10] or "")
@@ -475,7 +500,7 @@ class MetricsStore:
     def persist_conversation_rollup(
         self,
         conv: ConversationState,
-        file_sig: tuple[str, int, int, int, str, int, int, int],
+        file_sig: tuple[Any, ...],
         on_recover: Callable[[], None] | None = None,
         _allow_recover: bool = True,
     ) -> None:
@@ -521,6 +546,9 @@ class MetricsStore:
                     float(s.retry_wait_s),
                     int(s.retry_count),
                     str(s.counterfactual_model or ""),
+                    str(s.raw_model or ""),
+                    float(s.ttfc_s) if s.ttfc_s is not None else None,
+                    1 if s.thinking_exact else 0,
                 )
             )
 
@@ -559,6 +587,11 @@ class MetricsStore:
             conv.prompt_title,
             json.dumps(conv.hook_workspace_paths, separators=(",", ":")),
             1 if conv.is_subagent else 0,
+            int(file_sig[8]),
+            int(file_sig[9]),
+            int(file_sig[10]),
+            int(file_sig[11]),
+            int(file_sig[12]),
         )
 
         try:
@@ -567,7 +600,7 @@ class MetricsStore:
                     self.db.execute(
                         """
                         INSERT OR REPLACE INTO conv_meta VALUES (
-                            ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                            ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
                         )
                         """,
                         conv_meta_params,
@@ -637,14 +670,14 @@ class MetricsStore:
                     self.db.execute(
                         """
                         INSERT OR REPLACE INTO conv_meta VALUES (
-                            ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                            ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
                         )
                         """,
                         conv_meta_params,
                     )
                     if step_rows:
                         self.db.executemany(
-                            "INSERT INTO step_lite VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                            "INSERT INTO step_lite VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                             step_rows,
                         )
                     if failed_rows:
@@ -1233,7 +1266,8 @@ class MetricsStore:
                            SUM(est_delay_steps_count), SUM(est_total_delay_s),
                            SUM(compacted_events_count),
                            SUM(wasted_time_s), SUM(retry_steps_count), SUM(failed_turns_count),
-                           SUM(cold_delay_steps_count), SUM(est_cold_delay_s)
+                           SUM(cold_delay_steps_count), SUM(est_cold_delay_s),
+                           SUM(ttfc_steps_count), SUM(ttfc_sum_s), SUM(exact_thinking_steps_count)
                     FROM conv_model_totals
                     GROUP BY model_name
                     """
@@ -1253,7 +1287,8 @@ class MetricsStore:
                        SUM(est_delay_steps_count), SUM(est_total_delay_s),
                        SUM(compacted_events_count),
                        SUM(wasted_time_s), SUM(retry_steps_count), SUM(failed_turns_count),
-                       SUM(cold_delay_steps_count), SUM(est_cold_delay_s)
+                       SUM(cold_delay_steps_count), SUM(est_cold_delay_s),
+                       SUM(ttfc_steps_count), SUM(ttfc_sum_s), SUM(exact_thinking_steps_count)
                 FROM conv_model_totals
                 WHERE conv_id IN ({placeholders})
                 GROUP BY model_name
@@ -1283,7 +1318,8 @@ class MetricsStore:
                        SUM(est_delay_steps_count), SUM(est_total_delay_s),
                        SUM(compacted_events_count),
                        SUM(wasted_time_s), SUM(retry_steps_count), SUM(failed_turns_count),
-                       SUM(cold_delay_steps_count), SUM(est_cold_delay_s)
+                       SUM(cold_delay_steps_count), SUM(est_cold_delay_s),
+                       SUM(ttfc_steps_count), SUM(ttfc_sum_s), SUM(exact_thinking_steps_count)
                 FROM (
                     SELECT model_name, steps_count, compaction_steps_count,
                            input_tokens, cache_read_tokens,
@@ -1295,7 +1331,8 @@ class MetricsStore:
                            est_delay_steps_count, est_total_delay_s,
                            compacted_events_count,
                            wasted_time_s, retry_steps_count, failed_turns_count,
-                           cold_delay_steps_count, est_cold_delay_s
+                           cold_delay_steps_count, est_cold_delay_s,
+                           ttfc_steps_count, ttfc_sum_s, exact_thinking_steps_count
                     FROM hour_model_totals
                     WHERE hour_epoch >= ?
                     UNION ALL
@@ -1346,7 +1383,8 @@ class MetricsStore:
                    SUM(est_delay_steps_count), SUM(est_total_delay_s),
                    SUM(compacted_events_count),
                    SUM(wasted_time_s), SUM(retry_steps_count), SUM(failed_turns_count),
-                   SUM(cold_delay_steps_count), SUM(est_cold_delay_s)
+                   SUM(cold_delay_steps_count), SUM(est_cold_delay_s),
+                   SUM(ttfc_steps_count), SUM(ttfc_sum_s), SUM(exact_thinking_steps_count)
             FROM (
                 SELECT model_name, steps_count, compaction_steps_count,
                        input_tokens, cache_read_tokens,
@@ -1358,7 +1396,8 @@ class MetricsStore:
                        est_delay_steps_count, est_total_delay_s,
                        compacted_events_count,
                        wasted_time_s, retry_steps_count, failed_turns_count,
-                       cold_delay_steps_count, est_cold_delay_s
+                       cold_delay_steps_count, est_cold_delay_s,
+                       ttfc_steps_count, ttfc_sum_s, exact_thinking_steps_count
                 FROM hour_model_totals
                 WHERE conv_id IN ({placeholders}) AND hour_epoch >= ?
                 UNION ALL
