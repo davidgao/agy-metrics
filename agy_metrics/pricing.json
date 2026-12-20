@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-12-01",
+  "updated_at": "2026-12-19",
   "credits_per_usd": 100.0,
   "orchestrator": {
     "default_planner_id": "gemini-4-carbon",
@@ -40,6 +40,17 @@
         "input": 3.0,
         "cache_read": 0.15,
         "output": 15.0
+      }
+    },
+    {
+      "id": "gemini-helium",
+      "label": "Gemini Helium",
+      "pool": "gemini",
+      "match_any": ["helium"],
+      "rates": {
+        "input": 1.5,
+        "cache_read": 0.075,
+        "output": 7.5
       }
     },
     {

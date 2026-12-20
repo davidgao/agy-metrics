@@ -22,7 +22,7 @@ _WINDOW_SECONDS = {
     "30d": 30.0 * 86400.0,
 }
 _MAX_HYDRATED_CONVS = 16
-_ROLLUP_SCHEMA_VERSION = 11
+_ROLLUP_SCHEMA_VERSION = 12
 
 _CHARS_PER_TOKEN = 3.8
 _TEXT_CHARS_PER_TOKEN = 2.9
@@ -95,6 +95,7 @@ _SHORT_ELEMENT_ALIASES = {
     "carbon": "Carbon",
     "argon": "Argon",
     "neon": "Neon",
+    "helium": "Helium",
     "hydrogen": "Hydrogen",
 }
 
@@ -107,6 +108,7 @@ _SHORT_MODEL_ALIASES = {
     "carbon": "Gemini 4 Carbon",
     "argon": "Gemini 4 Argon",
     "neon": "Gemini 4 Neon",
+    "helium": "Gemini Helium",
     "hydrogen": "Gemini 4 Hydrogen",
     "opus": "Claude Opus",
     "sonnet": "Claude Sonnet",
@@ -118,6 +120,7 @@ _SHORT_MODEL_ALIASES = {
 
 _EFFORT_QUALIFIERS = {
     "xhigh": "XHigh",
+    "extra": "Extra",
     "high": "High",
     "medium": "Medium",
     "low": "Low",
@@ -341,8 +344,20 @@ def humanize_model_name(raw: str) -> str:
         tokens.pop()
 
     qualifiers: list[str] = []
-    while len(tokens) > 1 and tokens[-1].lower() in _EFFORT_QUALIFIERS:
-        qualifiers.append(_EFFORT_QUALIFIERS[tokens.pop().lower()])
+    while len(tokens) > 1:
+        if (
+            len(tokens) > 2
+            and tokens[-2].lower() == "extra"
+            and tokens[-1].lower() == "high"
+        ):
+            tokens.pop()
+            tokens.pop()
+            qualifiers.append("XHigh")
+            continue
+        if tokens[-1].lower() in _EFFORT_QUALIFIERS:
+            qualifiers.append(_EFFORT_QUALIFIERS[tokens.pop().lower()])
+            continue
+        break
     qualifiers.reverse()
 
     merged: list[str] = []

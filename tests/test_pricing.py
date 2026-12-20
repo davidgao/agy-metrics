@@ -38,17 +38,27 @@ class TestPricing(unittest.TestCase):
                 ("Gemini 4 Neon (High)", "gemini-4-neon", 3.0, 0.15, 15.0),
                 ("gemini-4-neon", "gemini-4-neon", 3.0, 0.15, 15.0),
                 ("Subagent · Gemini 4 Neon (High)", "gemini-4-neon", 3.0, 0.15, 15.0),
+                ("Gemini Helium (High)", "gemini-helium", 1.5, 0.075, 7.5),
+                ("gemini-helium", "gemini-helium", 1.5, 0.075, 7.5),
+                ("gemini-helium-xhigh", "gemini-helium", 1.5, 0.075, 7.5),
+                ("gemini-helium-minimal", "gemini-helium", 1.5, 0.075, 7.5),
+                ("gemini-4-helium-high", "gemini-helium", 1.5, 0.075, 7.5),
+                ("Subagent · Gemini Helium (High)", "gemini-helium", 1.5, 0.075, 7.5),
                 ("gemini-4-hydrogen", "gemini-4-hydrogen", 1.5, 0.075, 7.5),
                 ("Subagent · Gemini 4 Hydrogen (High)", "gemini-4-hydrogen", 1.5, 0.075, 7.5),
                 ("Gemini 3 Flash-Lite", "gemini-flash-lite", 0.3, 0.03, 2.5),
                 ("Subagent · flash_lite", "gemini-flash-lite", 0.3, 0.03, 2.5),
                 ("Subagent · Gemini Flash-Lite", "gemini-flash-lite", 0.3, 0.03, 2.5),
                 ("Gemini 3 Flash", "gemini-flash", 0.75, 0.075, 3.75),
+                ("Gemini 3.8 Flash", "gemini-flash", 0.75, 0.075, 3.75),
                 ("Gemini 3.1 Pro (High)", "gemini-pro", 2.0, 0.2, 12.0),
+                ("Gemini 3.1 Pro Preview", "gemini-pro", 2.0, 0.2, 12.0),
                 ("Subagent · pro", "gemini-pro", 2.0, 0.2, 12.0),
                 ("Subagent · Gemini Pro", "gemini-pro", 2.0, 0.2, 12.0),
                 ("Claude Opus 4.6 (Thinking)", "claude-opus", 4.0, 0.2, 20.0),
+                ("Claude Opus 5.5 (High)", "claude-opus", 4.0, 0.2, 20.0),
                 ("Claude Sonnet 4.6", "claude-sonnet", 2.0, 0.1, 10.0),
+                ("Claude Sonnet 5.5 (Medium)", "claude-sonnet", 2.0, 0.1, 10.0),
                 ("Claude Haiku 4.5", "claude-haiku", 0.8, 0.08, 4.0),
                 ("GPT-OSS 120B (Medium)", "gpt-oss", 0.15, 0.015, 0.6),
             ]
@@ -91,6 +101,20 @@ class TestPricing(unittest.TestCase):
             self.assertEqual(plan_neon.entry.catalog_id, "gemini-4-neon")
             self.assertFalse(plan_neon.entry.has_future_change)
 
+            exec_helium = cat_pre.resolve_model("Orchestrator (Helium) · Executor")
+            self.assertEqual(exec_helium.status, "priced")
+            self.assertEqual(exec_helium.orchestrator_role, "executor")
+            assert exec_helium.entry is not None and exec_helium.counterfactual_planner is not None
+            self.assertEqual(exec_helium.entry.catalog_id, "gemini-4-hydrogen")
+            self.assertEqual(exec_helium.counterfactual_planner.catalog_id, "gemini-helium")
+
+            plan_helium = cat_pre.resolve_model("Orchestrator (Helium) · Planner")
+            self.assertEqual(plan_helium.orchestrator_role, "planner")
+            assert plan_helium.entry is not None
+            self.assertEqual(plan_helium.entry.catalog_id, "gemini-helium")
+            self.assertFalse(plan_helium.entry.has_future_change)
+            self.assertFalse(plan_helium.entry.deprecated)
+
             plan_carbon = cat_pre.resolve_model("Orchestrator (Carbon) · Planner")
             self.assertEqual(plan_carbon.orchestrator_role, "planner")
             assert plan_carbon.entry is not None
@@ -123,6 +147,7 @@ class TestPricing(unittest.TestCase):
             cfg_items = {item["id"]: item for item in cat_pre.get_config()["catalog"]}
             self.assertTrue(cfg_items["gemini-4-argon"]["deprecated"])
             self.assertFalse(cfg_items["gemini-4-carbon"]["deprecated"])
+            self.assertFalse(cfg_items["gemini-helium"]["deprecated"])
 
             cat_dec = PricingCatalog(state_dir=state, as_of_date="2026-12-01")
             carbon_dec = cat_dec.resolve_model("Orchestrator (Carbon) · Planner").entry
@@ -752,6 +777,43 @@ class TestPricing(unittest.TestCase):
             self.assertEqual(res_hydro_orch.entry.catalog_id, "gemini-4-hydrogen")
             assert res_hydro_orch.counterfactual_planner is not None
             self.assertEqual(res_hydro_orch.counterfactual_planner.catalog_id, "gemini-4-neon")
+
+            res_helium_slug = cat.resolve_model("gemini-pro-orchestrator-helium")
+            self.assertEqual(res_helium_slug.status, "priced")
+            self.assertEqual(res_helium_slug.orchestrator_role, "planner")
+            assert res_helium_slug.entry is not None
+            self.assertEqual(res_helium_slug.entry.catalog_id, "gemini-helium")
+
+            res_sub_helium_slug = cat.resolve_model("Subagent · gemini-pro-orchestrator-helium")
+            self.assertEqual(res_sub_helium_slug.status, "priced")
+            self.assertIsNone(res_sub_helium_slug.orchestrator_role)
+            assert res_sub_helium_slug.entry is not None
+            self.assertEqual(res_sub_helium_slug.entry.catalog_id, "gemini-helium")
+
+            res_helium_orch = cat.resolve_model(
+                "Gemini Helium (Orchestrator)",
+                counterfactual_model="Gemini 4 Neon (High)",
+            )
+            self.assertEqual(res_helium_orch.status, "priced")
+            self.assertEqual(res_helium_orch.orchestrator_role, "executor")
+            assert res_helium_orch.entry is not None
+            self.assertEqual(res_helium_orch.entry.catalog_id, "gemini-helium")
+            assert res_helium_orch.counterfactual_planner is not None
+            self.assertEqual(res_helium_orch.counterfactual_planner.catalog_id, "gemini-4-neon")
+
+            helium_exec_val = cat.value_model_group(
+                "Executor · Gemini Helium (High)",
+                1,
+                1_000_000,
+                0,
+                0,
+                counterfactual_model="Gemini 4 Neon (High)",
+            )
+            self.assertEqual(helium_exec_val["status"], "priced")
+            self.assertEqual(helium_exec_val["catalog_id"], "gemini-helium")
+            self.assertEqual(helium_exec_val["orchestrator_role"], "executor")
+            self.assertAlmostEqual(helium_exec_val["cost_usd"], 1.5, places=6)
+            self.assertAlmostEqual(helium_exec_val["orchestrator_savings_usd"], 1.5, places=6)
 
             for opaque_planner in (
                 "gemini-pro-orchestrator",

@@ -1199,10 +1199,25 @@ class TestParserAndSubagents(unittest.TestCase):
             ("gemini-4-neon-tiered-high", "Gemini 4 Neon (High)"),
             ("gemini-4-neon-tiered-xhigh", "Gemini 4 Neon (XHigh)"),
             ("neon", "Gemini 4 Neon"),
+            ("gemini-helium", "Gemini Helium"),
+            ("gemini-helium-high", "Gemini Helium (High)"),
+            ("gemini-helium-xhigh", "Gemini Helium (XHigh)"),
+            ("gemini-helium-minimal", "Gemini Helium (Minimal)"),
+            ("gemini-helium-extra-high", "Gemini Helium (XHigh)"),
+            ("gemini-helium-extra", "Gemini Helium (Extra)"),
+            ("gemini-helium-tiered-high", "Gemini Helium (High)"),
+            ("gemini-4-helium-tiered-xhigh", "Gemini 4 Helium (XHigh)"),
+            ("helium", "Gemini Helium"),
+            ("Gemini Helium (High)", "Gemini Helium (High)"),
+            ("gemini-pro-orchestrator-helium", "Orchestrator (Helium)"),
+            ("Executor · gemini-helium-high", "Executor · Gemini Helium (High)"),
             ("gemini-3.1-pro-tiered-high", "Gemini 3.1 Pro (High)"),
+            ("gemini-3.1-pro-preview", "Gemini 3.1 Pro Preview"),
             ("gemini-3-flash-tiered-low", "Gemini 3 Flash (Low)"),
             ("claude-sonnet-4-6", "Claude Sonnet 4.6"),
+            ("claude-sonnet-5-5-medium", "Claude Sonnet 5.5 (Medium)"),
             ("claude-opus-4-6-thinking", "Claude Opus 4.6 (Thinking)"),
+            ("claude-opus-5-5-high", "Claude Opus 5.5 (High)"),
             ("gpt-oss-120b-medium", "GPT-OSS 120B (Medium)"),
             ("claude-3-5-sonnet-20241022", "Claude 3.5 Sonnet"),
             ("flash_lite", "Gemini Flash-Lite"),
@@ -1237,6 +1252,22 @@ class TestParserAndSubagents(unittest.TestCase):
         self.assertEqual(
             normalize_step_model("Orchestrator (Neon) · Planner", is_subagent=True),
             "Subagent · Gemini 4 Neon",
+        )
+        self.assertEqual(
+            normalize_step_model("gemini-helium-xhigh", is_subagent=True),
+            "Subagent · Gemini Helium (XHigh)",
+        )
+        self.assertEqual(
+            normalize_step_model("Orchestrator (Helium) · Planner", is_subagent=True),
+            "Subagent · Gemini Helium",
+        )
+        self.assertEqual(
+            normalize_step_model("Gemini Helium (Orchestrator)", is_subagent=True),
+            "Subagent · Gemini Helium",
+        )
+        self.assertEqual(
+            normalize_step_model("gemini-pro-orchestrator-helium", is_subagent=True),
+            "Subagent · Gemini Helium",
         )
         self.assertEqual(
             normalize_step_model("Subagent · gemini-4-hydrogen-tiered-high", is_subagent=True),
